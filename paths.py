@@ -29,6 +29,7 @@ import tempfile
 import uuid
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit
 
 import bpy
 
@@ -37,26 +38,64 @@ from . import client_lib, global_vars, reports, utils
 
 bk_logger = logging.getLogger(__name__)
 
-BLENDKIT_API = f"{global_vars.SERVER}/api/v1"
-BLENDKIT_OAUTH_LANDING_URL = f"{global_vars.SERVER}/oauth-landing"
-BLENDKIT_PLANS_URL = f"{global_vars.SERVER}/plans/pricing"
-BLENDKIT_REPORT_URL = f"{global_vars.SERVER}/usage_report"
-BLENDKIT_USER_ASSETS_URL = f"{global_vars.SERVER}/my-assets"
-BLENDKIT_ASSETS_EDIT_URL = f"{global_vars.SERVER}/asset-edit"
 BLENDKIT_MANUAL_URL = "https://youtu.be/0P8ZjfbUjeA"
-BLENDKIT_MODEL_UPLOAD_INSTRUCTIONS_URL = f"{global_vars.SERVER}/docs/upload/"
-BLENDKIT_PRINTABLE_UPLOAD_INSTRUCTIONS_URL = (
-    f"{global_vars.SERVER}/docs/upload-printables/"
-)
-BLENDKIT_MATERIAL_UPLOAD_INSTRUCTIONS_URL = (
-    f"{global_vars.SERVER}/docs/uploading-material/"
-)
-BLENDKIT_BRUSH_UPLOAD_INSTRUCTIONS_URL = f"{global_vars.SERVER}/docs/uploading-brush/"
-BLENDKIT_HDR_UPLOAD_INSTRUCTIONS_URL = f"{global_vars.SERVER}/docs/uploading-hdr/"
-BLENDKIT_SCENE_UPLOAD_INSTRUCTIONS_URL = f"{global_vars.SERVER}/docs/uploading-scene/"
-BLENDKIT_ADDON_UPLOAD_INSTRUCTIONS_URL = f"{global_vars.SERVER}/add-ons-upload-beta/"
-BLENDKIT_LOGIN_URL = f"{global_vars.SERVER}/accounts/login"
-BLENDKIT_SIGNUP_URL = f"{global_vars.SERVER}/accounts/register"
+
+
+def set_server(server: str) -> None:
+    """Update the server and every URL derived from it without reloading modules."""
+    global BLENDKIT_API, BLENDKIT_OAUTH_LANDING_URL, BLENDKIT_PLANS_URL
+    global BLENDKIT_REPORT_URL, BLENDKIT_USER_ASSETS_URL, BLENDKIT_ASSETS_EDIT_URL
+    global BLENDKIT_MODEL_UPLOAD_INSTRUCTIONS_URL
+    global BLENDKIT_PRINTABLE_UPLOAD_INSTRUCTIONS_URL
+    global BLENDKIT_MATERIAL_UPLOAD_INSTRUCTIONS_URL
+    global BLENDKIT_BRUSH_UPLOAD_INSTRUCTIONS_URL, BLENDKIT_HDR_UPLOAD_INSTRUCTIONS_URL
+    global BLENDKIT_SCENE_UPLOAD_INSTRUCTIONS_URL
+    global BLENDKIT_ADDON_UPLOAD_INSTRUCTIONS_URL
+    global BLENDKIT_LOGIN_URL, BLENDKIT_SIGNUP_URL
+
+    server = server.strip().rstrip("/")
+    parsed = urlsplit(server)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "Server must be an HTTP(S) base URL without credentials, query or fragment"
+        )
+
+    old_server = global_vars.SERVER
+    global_vars.SERVER = server
+    BLENDKIT_API = f"{server}/api/v1"
+    BLENDKIT_OAUTH_LANDING_URL = f"{server}/oauth-landing"
+    BLENDKIT_PLANS_URL = f"{server}/plans/pricing"
+    BLENDKIT_REPORT_URL = f"{server}/usage_report"
+    BLENDKIT_USER_ASSETS_URL = f"{server}/my-assets"
+    BLENDKIT_ASSETS_EDIT_URL = f"{server}/asset-edit"
+    BLENDKIT_MODEL_UPLOAD_INSTRUCTIONS_URL = f"{server}/docs/upload/"
+    BLENDKIT_PRINTABLE_UPLOAD_INSTRUCTIONS_URL = f"{server}/docs/upload-printables/"
+    BLENDKIT_MATERIAL_UPLOAD_INSTRUCTIONS_URL = f"{server}/docs/uploading-material/"
+    BLENDKIT_BRUSH_UPLOAD_INSTRUCTIONS_URL = f"{server}/docs/uploading-brush/"
+    BLENDKIT_HDR_UPLOAD_INSTRUCTIONS_URL = f"{server}/docs/uploading-hdr/"
+    BLENDKIT_SCENE_UPLOAD_INSTRUCTIONS_URL = f"{server}/docs/uploading-scene/"
+    BLENDKIT_ADDON_UPLOAD_INSTRUCTIONS_URL = f"{server}/add-ons-upload-beta/"
+    BLENDKIT_LOGIN_URL = f"{server}/accounts/login"
+    BLENDKIT_SIGNUP_URL = f"{server}/accounts/register"
+    global_vars.TIPS[:] = [
+        (
+            text,
+            server + url[len(old_server) :]
+            if url.startswith(old_server + "/")
+            else url,
+        )
+        for text, url in global_vars.TIPS
+    ]
+
+
+set_server(global_vars.SERVER)
 
 WINDOWS_PATH_LIMIT = 250
 ASSET_LIBRARY_NAME = "Blendkit"
