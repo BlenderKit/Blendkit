@@ -33,7 +33,17 @@ if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
 
 
-from . import client_lib, datas, download, global_vars, paths, utils
+from . import (
+    client_lib,
+    client_tasks,
+    datas,
+    download,
+    global_vars,
+    paths,
+    search,
+    timer,
+    utils,
+)
 
 
 def client_is_responding() -> tuple[bool, str]:
@@ -107,6 +117,89 @@ class TestClientStartupPath(unittest.TestCase):
             self.assertEqual(arguments[arguments.index("--global_dir") + 1], configured)
             mock_bpy.path.abspath.assert_called_once_with("//custom assets")
             self.assertNotIn("env", popen.call_args.kwargs)
+
+
+class TestClientServerSettings(unittest.TestCase):
+    def setUp(self):
+        self.original_server = global_vars.SERVER
+        self.original_urls = {
+            name: value
+            for name, value in vars(paths).items()
+            if name.startswith("BLENDKIT_")
+        }
+        self.original_tips = global_vars.TIPS[:]
+        self.addCleanup(lambda: setattr(global_vars, "TIPS", self.original_tips))
+        self.addCleanup(lambda: vars(paths).update(self.original_urls))
+        self.addCleanup(lambda: setattr(global_vars, "SERVER", self.original_server))
+        patch = mock.patch.object(client_lib, "bpy")
+        self.bpy = patch.start()
+        self.addCleanup(patch.stop)
+        self.preferences = self.bpy.context.preferences.addons[
+            client_lib.__package__
+        ].preferences
+        self.preferences.send_usage_data = True
+
+    def test_server_only_broadcast_updates_api_and_login_urls(self):
+        task = mock.Mock(result={"shared": {"server": "https://devel.blendkit.com/"}})
+        client_lib.handle_settings_task(task)
+        self.assertEqual(global_vars.SERVER, "https://devel.blendkit.com")
+        self.assertEqual(paths.BLENDKIT_API, "https://devel.blendkit.com/api/v1")
+        self.assertEqual(
+            paths.BLENDKIT_OAUTH_LANDING_URL,
+            "https://devel.blendkit.com/oauth-landing",
+        )
+        self.assertEqual(
+            paths.BLENDKIT_LOGIN_URL, "https://devel.blendkit.com/accounts/login"
+        )
+        self.assertTrue(self.preferences.send_usage_data)
+
+    def test_server_sync_is_not_skipped_when_usage_setting_matches(self):
+        task = mock.Mock(
+            result={
+                "shared": {
+                    "server": "https://devel.blendkit.com",
+                    "usage_data_opt_out": False,
+                }
+            }
+        )
+        client_lib.handle_settings_task(task)
+        self.assertEqual(global_vars.SERVER, "https://devel.blendkit.com")
+        self.assertTrue(self.preferences.send_usage_data)
+
+    def test_dispatched_settings_change_the_next_search_destination(self):
+        task = client_tasks.Task(
+            data={},
+            app_id="test-app",
+            task_type="settings",
+            status="finished",
+            result={"shared": {"server": "https://devel.blendkit.com/"}},
+        )
+        timer.handle_task(task)
+        url = search.query_to_url(
+            {"query": "chair", "asset_type": "model"},
+            addon_version="3.21.8",
+            blender_version="3.0.1",
+        )
+        self.assertEqual(urlparse(url).netloc, "devel.blendkit.com")
+        self.assertEqual(urlparse(url).path, "/api/v1/search/")
+
+    def test_invalid_server_does_not_replace_urls_or_block_usage_sync(self):
+        original_api = paths.BLENDKIT_API
+        for server in (
+            "",
+            "file:///tmp/server",
+            "https://user:password@example.test",
+            7,
+        ):
+            with self.subTest(server=server):
+                task = mock.Mock(
+                    result={"shared": {"server": server, "usage_data_opt_out": True}}
+                )
+                with self.assertLogs(client_lib.bk_logger, level="WARNING"):
+                    client_lib.handle_settings_task(task)
+                self.assertEqual(global_vars.SERVER, self.original_server)
+                self.assertEqual(paths.BLENDKIT_API, original_api)
+                self.assertFalse(self.preferences.send_usage_data)
 
 
 @unittest.skipIf(os.getenv("TESTS_TYPE") == "FAST", "slow")
