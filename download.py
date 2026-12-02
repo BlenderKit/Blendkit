@@ -16,9 +16,8 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
-from __future__ import annotations
-
 import copy
+import inspect
 import json
 import logging
 import os
@@ -32,6 +31,7 @@ import bpy  # type: ignore
 import requests
 
 from . import (
+    addon_variants,
     append_link,
     client_lib,
     client_tasks,
@@ -47,6 +47,8 @@ from . import (
 
 
 if bpy.app.version >= (4, 2, 0):
+    from bl_pkg import bl_extension_ops, bl_extension_utils
+
     from . import override_extension_draw
 from bpy.app.handlers import persistent  # type: ignore
 from bpy.props import (  # type: ignore
@@ -289,7 +291,7 @@ def install_addon_from_local_file(
     bk_logger.info("Installing addon '%s' from local file: %s", addon_name, file_path)
 
     status = get_addon_installation_status(asset_data)
-    if status["installed"]:
+    if status["installed"] and not asset_data.get("replaceInstalledVariant"):
         reports.add_report(f"Addon '{addon_name}' is already installed", type="INFO")
         return
 
@@ -300,11 +302,32 @@ def install_addon_from_local_file(
         reports.add_report(error_msg, type="ERROR")
         raise Exception(error_msg)
 
+    if not bl_extension_utils.pkg_is_legacy_addon(file_path):
+        manifest = bl_extension_utils.pkg_manifest_dict_from_archive_or_error(file_path)
+        if isinstance(manifest, str):
+            raise Exception(f"Cannot install addon '{addon_name}': {manifest}")
+        compatibility_check = (
+            bl_extension_ops.pkg_manifest_params_compatible_or_error_for_this_system
+        )
+        compatibility_args = {
+            "blender_version_min": manifest.get("blender_version_min") or "",
+            "blender_version_max": manifest.get("blender_version_max") or "",
+            "platforms": manifest.get("platforms") or [],
+        }
+        if "python_versions" in inspect.signature(compatibility_check).parameters:
+            compatibility_args["python_versions"] = []
+        compatibility_error = compatibility_check(**compatibility_args)
+        if compatibility_error:
+            raise Exception(
+                f"Cannot install addon '{addon_name}': {compatibility_error}"
+            )
+
     # Install from file to the Blendkit repository
     result = bpy.ops.extensions.package_install_files(
         repo=repo.module,
         filepath=file_path,
         enable_on_install=enable_on_install,
+        **({"overwrite": True} if asset_data.get("replaceInstalledVariant") else {}),
     )
     if "FINISHED" not in result:
         raise Exception(f"Installation failed - operation returned: {result}")
@@ -313,7 +336,9 @@ def install_addon_from_local_file(
     if not post_install_status["installed"]:
         raise Exception(
             f"Installation verification failed: '{addon_name}' was not installed. "
-            f"This may be due to version compatibility issues or other requirements not being met."
+            f"Expected package '{asset_data.get('dictParameters', {}).get('extensionId')}' "
+            f"in repository '{repo.module}'. "
+            "Check the Blender console for installation errors."
         )
 
     status_text = "enabled" if enable_on_install else "disabled"
@@ -1327,8 +1352,15 @@ def _report_download_error(task_id: str, reason: str, details: str = "") -> None
     reason = reason.strip() or "The Client did not provide an error reason."
     message = reports.humanize_server_message(reason)
     lower_message = message.lower()
+    installation_failed = asset.get(
+        "assetType"
+    ) == "addon" and lower_message.startswith(
+        "the file downloaded, but blender could not install the add-on:"
+    )
 
-    if "local blendkit client" in lower_message:
+    if installation_failed:
+        hint = "Check the add-on's requirements or send this error to its author."
+    elif "local blendkit client" in lower_message:
         hint = "Restart Blender to reconnect to the local Blendkit Client, then retry."
     elif any(
         text in lower_message
@@ -1372,10 +1404,19 @@ def _report_download_error(task_id: str, reason: str, details: str = "") -> None
     lines = [
         f'Could not load "{asset.get("name", "Asset")}".',
         shorten(message, width=352, placeholder="... (full error in Blender console)"),
-        f"Last status: {task.get('text') or 'Waiting for download status'} "
-        f"({task.get('progress', 0)}%).",
+        (
+            "The download completed; add-on installation failed."
+            if installation_failed
+            else f"Last status: {task.get('text') or 'Waiting for download status'} "
+            f"({task.get('progress', 0)}%)."
+        ),
         hint,
-        "Still failing? Preferences > Add-ons > Blendkit > Client log.",
+        (
+            "Installation details: Blender console "
+            "(Window > Toggle System Console on Windows)."
+            if installation_failed
+            else "Still failing? Preferences > Add-ons > Blendkit > Client log."
+        ),
         "Copy the log text into your bug report (no file attachment needed).",
     ]
     diagnostics = (
@@ -1415,7 +1456,12 @@ def handle_download_task(task: client_tasks.Task) -> None:
             return
         except Exception as e:
             bk_logger.exception("Asset appending/linking has failed: %s", e)
-            task.message = f"The file downloaded, but Blender could not import it: {e}"
+            action = (
+                "install the add-on"
+                if task.data.get("asset_data", {}).get("assetType") == "addon"
+                else "import it"
+            )
+            task.message = f"The file downloaded, but Blender could not {action}: {e}"
             task.status = "error"
 
     if task.status == "error":
@@ -2101,6 +2147,19 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
 
     asset_data: StringProperty()  # type: ignore # JSON encoded asset data
 
+    def variant_items(self, context):
+        return addon_variants.variant_enum_items(self.asset_data)
+
+    def update_variant(self, context):
+        self.confirm_incompatible = False
+        self.replace_variant = False
+
+    variant_id: EnumProperty(name="Variant", items=variant_items, update=update_variant)
+    replace_variant: BoolProperty(
+        name="Install selected variant (replace installed package)",
+        default=False,
+    )
+
     # Actions for not installed addons
     action_not_installed: EnumProperty(
         name="Action",
@@ -2173,6 +2232,11 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
 
         try:
             asset_data = json.loads(self.asset_data)
+            if asset_data.get("structure") == "variant_parent":
+                layout.prop(self, "variant_id")
+                asset_data = addon_variants.resolve_variant(
+                    asset_data, self.variant_id, global_vars.SERVER
+                )
         except:
             layout.label(text="Invalid asset data")
             return
@@ -2181,6 +2245,10 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
         status = get_addon_installation_status(asset_data)
 
         layout.label(text=f"Addon: {addon_name}")
+        if asset_data.get("parentAssetBaseId"):
+            layout.label(text=addon_variants.variant_price(asset_data))
+            if status["installed"]:
+                layout.prop(self, "replace_variant")
         layout.separator()
 
         # Compatibility warning (shown only when relevant).
@@ -2188,11 +2256,11 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
         if not is_compat:
             cur = utils.get_blender_version()
             if min_v and max_v:
-                rng = f"{min_v} \u2013 {max_v}"
+                rng = f">= {min_v}, < {max_v}"
             elif min_v:
                 rng = f"{min_v}+"
             else:
-                rng = f"\u2264 {max_v}"
+                rng = f"< {max_v}"
             warn = layout.box()
             warn.alert = True
             warn.label(
@@ -2236,6 +2304,10 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
         self.action_not_installed = "INSTALL_AND_ENABLE"
         self.action_installed_enabled = "DISABLE"
         self.action_installed_disabled = "ENABLE"
+        parent = json.loads(self.asset_data or "{}")
+        selected = addon_variants.selected_variant(parent)
+        if selected:
+            self.variant_id = selected["id"]
         wm = context.window_manager
         return wm.invoke_props_dialog(self, width=350)
 
@@ -2243,6 +2315,20 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
 
         try:
             asset_data = json.loads(self.asset_data)
+            if asset_data.get("structure") == "variant_parent":
+                search.refresh_addon_variant(asset_data, self.variant_id)
+                asset_data = addon_variants.resolve_variant(
+                    asset_data, self.variant_id, global_vars.SERVER
+                )
+            elif asset_data.get("parentAssetBaseId"):
+                parent = {
+                    "assetBaseId": asset_data["parentAssetBaseId"],
+                    "variants": [asset_data],
+                }
+                search.refresh_addon_variant(parent, asset_data["id"])
+                asset_data = addon_variants.resolve_variant(
+                    parent, asset_data["id"], global_vars.SERVER
+                )
         except:
             reports.add_report("Invalid asset data", type="ERROR")
             return {"CANCELLED"}
@@ -2258,6 +2344,10 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
             selected_action = self.action_installed_enabled
         else:
             selected_action = self.action_installed_disabled
+
+        if asset_data.get("parentAssetBaseId") and self.replace_variant:
+            selected_action = "INSTALL_AND_ENABLE"
+            asset_data["replaceInstalledVariant"] = True
 
         # For non-install actions, we need the repository and pkg_id
         repo_index = -1
@@ -2282,6 +2372,30 @@ class BlenderkitAddonChoiceOperator(bpy.types.Operator):
                 "INSTALL_AND_TEMP_ENABLE",
                 "INSTALL_ONLY",
             ):
+                if asset_data.get("structure") == "variant_parent":
+                    self.report({"ERROR"}, "No public variants available")
+                    return {"CANCELLED"}
+                if asset_data.get("parentAssetBaseId") and not asset_data.get(
+                    "canDownload"
+                ):
+                    bpy.ops.wm.blenderkit_url_dialog(
+                        "INVOKE_DEFAULT",
+                        url=addon_variants.variant_gallery_url(
+                            paths.get_asset_gallery_url(
+                                asset_data["parentAssetBaseId"]
+                            ),
+                            asset_data,
+                        ),
+                        message="Purchase or sign in to download this variant.",
+                        link_text="View selected variant online",
+                    )
+                    return {"CANCELLED"}
+                if asset_data.get("parentAssetBaseId") and not any(
+                    file.get("fileType") == "zip_file"
+                    for file in asset_data.get("files", [])
+                ):
+                    self.report({"ERROR"}, "Selected variant has no ZIP archive")
+                    return {"CANCELLED"}
                 # Block installation when the addon's declared Blender version
                 # range does not include this Blender, unless the user has
                 # explicitly confirmed via the checkbox.
@@ -2625,6 +2739,12 @@ class BlenderkitDownloadOperator(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         preferences = bpy.context.preferences.addons[__package__].preferences
         self.asset_data = self.get_asset_data(context)
+
+        if self.asset_data.get("structure") == "variant_parent":
+            bpy.ops.scene.blenderkit_addon_choice(
+                "INVOKE_DEFAULT", asset_data=json.dumps(self.asset_data)
+            )
+            return {"FINISHED"}
 
         if not has_asset_files(self.asset_data):
             msg = f"Asset {self.asset_data['displayName']} has no files. Author should reupload the asset."

@@ -17,6 +17,7 @@
 # ##### END GPL LICENSE BLOCK #####
 
 import copy
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -30,6 +31,35 @@ import bpy
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
 from . import client_tasks, datas, global_vars, search
+
+
+class TestPreviewImageDependencies(unittest.TestCase):
+    def tearDown(self):
+        img = bpy.data.images.get(".blendkit_logo.png")
+        if img is not None:
+            bpy.data.images.remove(img)
+
+    def test_cached_preview_is_packed_before_returning(self):
+        path = search.paths.get_addon_thumbnail_path("blendkit_logo.png")
+        img = bpy.data.images.load(path, check_existing=False)
+        img.name = ".blendkit_logo.png"
+        context = types.SimpleNamespace(
+            window_manager=types.SimpleNamespace(
+                blenderkitUI=types.SimpleNamespace(asset_type="MODEL")
+            )
+        )
+        asset = {"thumbnail_small": "blendkit_logo.png"}
+        with (
+            patch.object(
+                search, "bpy", types.SimpleNamespace(context=context, data=bpy.data)
+            ),
+            patch.object(
+                search.paths, "get_temp_dir", return_value=search.os.path.dirname(path)
+            ),
+        ):
+            self.assertTrue(search.load_preview(asset))
+        self.assertIsNotNone(img.packed_file)
+        self.assertNotIn(path, bpy.utils.blend_paths(absolute=True, packed=False))
 
 
 def mocked_preferences() -> Mock:
@@ -64,6 +94,114 @@ def mocked_ui_props() -> Mock:
 
 
 # TODO: Add test for build_common_query()
+
+
+class TestAddonSearchFiltering(unittest.TestCase):
+    def test_status_is_stored_when_not_filtering_installed_only(self):
+        installed = {"id": "installed", "downloaded": 0}
+        not_installed = {"id": "not-installed", "downloaded": 0}
+
+        def installation_status(asset):
+            is_installed = asset["id"] == "installed"
+            return {"installed": is_installed, "enabled": is_installed}
+
+        with patch.object(
+            search.download,
+            "get_addon_installation_status",
+            side_effect=installation_status,
+        ) as get_status:
+            results = search.filter_addon_search_results(
+                [installed, not_installed], filter_installed_only=False
+            )
+
+        self.assertEqual(results, [installed, not_installed])
+        self.assertEqual(get_status.call_count, 2)
+        self.assertEqual(installed["downloaded"], 100)
+        self.assertTrue(installed["enabled"])
+        self.assertEqual(not_installed["downloaded"], 0)
+        self.assertFalse(not_installed["enabled"])
+
+
+class TestAddonVariantSearch(unittest.TestCase):
+    def test_old_client_metadata_restored_without_replacing_asset(self):
+        parent = {"id": "parent", "assetType": "addon", "canDownload": False}
+        model = {"id": "model", "assetType": "model"}
+        context = Mock()
+        context.preferences.addons = {
+            search.__package__: Mock(preferences=Mock(api_key="test-key"))
+        }
+        original = {
+            "id": "parent",
+            "structure": "variant_parent",
+            "variants": [{"id": "free", "isDefault": True}],
+        }
+        with (
+            patch.object(search.bpy, "context", context),
+            patch.object(search, "get_search_simple", return_value=[original]) as query,
+        ):
+            search.restore_addon_variant_metadata([parent, model])
+        query.assert_called_once_with(
+            {"asset_id": "parent"}, page_size=1, max_results=1, api_key="test-key"
+        )
+        self.assertEqual(parent["structure"], "variant_parent")
+        self.assertEqual(parent["variants"][0]["id"], "free")
+        self.assertFalse(parent["canDownload"])
+        self.assertNotIn("structure", model)
+
+    def test_current_client_metadata_does_not_trigger_extra_request(self):
+        with patch.object(search, "get_search_simple") as query:
+            search.restore_addon_variant_metadata(
+                [
+                    {
+                        "id": "parent",
+                        "assetType": "addon",
+                        "structure": "variant_parent",
+                        "variants": [],
+                    }
+                ]
+            )
+        query.assert_not_called()
+
+    def test_nested_variant_prices_use_version_uuid(self):
+        parent = {"id": "parent", "variants": [{"id": "free"}, {"id": "paid"}]}
+        with patch.object(
+            search.search_price,
+            "query_user_price",
+            return_value=[{"versionUuid": "paid", "discountedPrice": "5.00"}],
+        ) as query:
+            search._inject_user_price_data([parent])
+        query.assert_called_once_with(
+            version_uuids=["parent", "free", "paid"], page_size=3
+        )
+        self.assertEqual(parent["variants"][1]["userPrice"], "5.00")
+        self.assertNotIn("userPrice", parent)
+
+    def test_refresh_updates_only_selected_variant(self):
+        parent = {
+            "id": "parent",
+            "assetBaseId": "parent-base",
+            "variants": [{"id": "paid"}],
+            "tooltip_data": {},
+        }
+        context = Mock()
+        context.preferences.addons = {
+            search.__package__: Mock(preferences=Mock(api_key="test-key"))
+        }
+        with (
+            patch.object(search.bpy, "context", context),
+            patch.object(
+                search,
+                "get_search_simple",
+                return_value=[{"id": "paid", "canDownload": True}],
+            ) as query,
+        ):
+            search.refresh_addon_variant(parent, "paid")
+        query.assert_called_once_with(
+            {"asset_id": "paid"}, page_size=1, max_results=1, api_key="test-key"
+        )
+        self.assertTrue(parent["variants"][0]["canDownload"])
+        self.assertEqual(parent["id"], "parent")
+        self.assertNotIn("tooltip_data", parent)
 
 
 class TestDecideOrdering(unittest.TestCase):

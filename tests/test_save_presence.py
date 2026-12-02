@@ -28,7 +28,7 @@ import requests
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
 
-from . import client_lib, client_tasks, download, utils
+from . import client_lib, client_tasks, download, global_vars, paths, utils
 
 
 class Block:
@@ -337,6 +337,7 @@ class UsageDataSettingTests(unittest.TestCase):
         return bpy.context.preferences.addons[utils.__package__].preferences
 
     def setUp(self):
+        self.addCleanup(paths.set_server, global_vars.SERVER)
         self.original = self._prefs().send_usage_data
         push = mock.patch.object(client_lib, "set_usage_data_opt_out")
         self.push = push.start()

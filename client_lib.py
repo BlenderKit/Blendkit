@@ -449,11 +449,26 @@ applying_client_settings = False
 def handle_settings_task(task) -> None:
     """Mirror the Client's shared settings into the add-on preferences.
 
-    The Client broadcasts its settings on every report; the opt-out may have
-    been changed from another host, so the preference follows the Client.
+    The Client broadcasts its settings on every report. Apply the server even
+    when the opt-out is absent or already matches the local preference.
     """
     global applying_client_settings
     shared = (task.result or {}).get("shared") or {}
+    if "server" in shared:
+        server = shared["server"]
+        if not isinstance(server, str):
+            bk_logger.warning("Ignoring non-text server address from Client settings")
+        else:
+            server = server.strip().rstrip("/")
+            if server != global_vars.SERVER:
+                from . import paths
+
+                try:
+                    paths.set_server(server)
+                except ValueError as exc:
+                    bk_logger.warning("Ignoring invalid Client server setting: %s", exc)
+                else:
+                    bk_logger.info("Server updated from Client settings: %s", server)
     if "usage_data_opt_out" not in shared:
         return
     preferences = bpy.context.preferences.addons[__package__].preferences

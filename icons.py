@@ -52,6 +52,7 @@ icons_read = {
     "logo_artstation.png": "logo_artstation",
     "logo_discord.png": "logo_discord",
     "logo_facebook.png": "logo_facebook",
+    "logo_github.png": "logo_github",
     "logo_instagram.png": "logo_instagram",
     "logo_tiktok.png": "logo_tiktok",
     "logo_vimeo.png": "logo_vimeo",
@@ -91,6 +92,7 @@ for w in possible_wh_values:
         icons_read[f"{w:04}.png"] = f"BK{w}"
 
 verification_icons = {
+    "vs_draft.png": "draft",
     "vs_ready.png": "ready",
     "vs_deleted.png": "deleted",
     "vs_uploaded.png": "uploaded",

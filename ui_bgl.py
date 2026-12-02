@@ -91,6 +91,34 @@ def overlay_matrix_guard(region=None, *args, **kwargs):
                 bk_logger.exception("Failed to restore overlay matrix state")
 
 
+@contextmanager
+def overlay_depth_state_guard():
+    """Disable depth test and depth writes for 2D overlays, then restore them.
+
+    Draw handlers of other add-ons may leave depth testing enabled. 2D overlay
+    elements are all drawn at the same depth, so with e.g. ``LESS`` everything
+    drawn after the first element (thumbnails, labels) gets discarded.
+    Also usable as a decorator on draw callbacks.
+    """
+
+    previous_state = None
+    try:
+        previous_state = (gpu.state.depth_test_get(), gpu.state.depth_mask_get())
+        gpu.state.depth_test_set("NONE")
+        gpu.state.depth_mask_set(False)
+    except Exception:  # noqa: BLE001
+        bk_logger.exception("Failed to prepare overlay depth state")
+    try:
+        yield
+    finally:
+        if previous_state is not None:
+            try:
+                gpu.state.depth_test_set(previous_state[0])
+                gpu.state.depth_mask_set(previous_state[1])
+            except Exception:  # noqa: BLE001
+                bk_logger.exception("Failed to restore overlay depth state")
+
+
 def _ortho_projection_matrix(width: float, height: float, *, near=-100.0, far=100.0):
     """Return a pixel-aligned orthographic projection matrix."""
 
@@ -826,6 +854,12 @@ def _unpack_scratch_image(img) -> None:
         img.unpack(method="REMOVE")
 
 
+def _release_scratch_image(img) -> None:
+    """Detach the scratch image before Blender can check bundle dependencies."""
+    img.source = "GENERATED"
+    img.filepath_raw = ""
+
+
 def _get_scratch_image():
     """Return a single persistent bpy.types.Image reused for all thumbnail
     conversions, avoiding per-thumbnail image add/remove (which forces a
@@ -855,10 +889,11 @@ def _legacy_path_to_gpu_texture(path: str) -> Optional[gpu.types.GPUTexture]:
     """Original load+remove path, kept as a fallback if the scratch-image
     approach fails for some reason."""
     img = bpy.data.images.load(path, check_existing=False)
-    img.gl_load()
-    tex = gpu.texture.from_image(img)
-    bpy.data.images.remove(img)
-    return tex
+    try:
+        img.gl_load()
+        return gpu.texture.from_image(img)
+    finally:
+        bpy.data.images.remove(img)
 
 
 def _gl_texture_limit_px() -> Optional[int]:
@@ -917,6 +952,7 @@ def path_to_gpu_texture(path: str) -> Optional[gpu.types.GPUTexture]:
         # do not spam log with warnings, just return None
         return None
 
+    img = None
     try:
         img = _get_scratch_image()
         if img is None:
@@ -961,6 +997,9 @@ def path_to_gpu_texture(path: str) -> Optional[gpu.types.GPUTexture]:
             tex = _legacy_path_to_gpu_texture(path)
         except Exception:
             return None
+    finally:
+        if img is not None:
+            _release_scratch_image(img)
 
     cached_gpu_textures[path] = tex
     return tex

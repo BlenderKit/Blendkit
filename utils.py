@@ -1032,6 +1032,16 @@ def img_to_preview(img, copy_original=False):
             img.preview.image_pixels_float = img.pixels[:]
 
 
+def pack_ui_image(img: bpy.types.Image) -> None:
+    """Keep UI images self-contained before returning them to the UI.
+
+    Blender's bundle-copy check includes hidden images, so deferring packing
+    until periodic cleanup leaves a window where copying fails (#2364).
+    """
+    if img.packed_file is None:
+        img.pack()
+
+
 def get_hidden_image(
     tpath, bdata_name, force_reload: bool = False, colorspace: str = ""
 ) -> bpy.types.Image:
@@ -1063,7 +1073,7 @@ def get_hidden_image(
         else:
             if img.filepath != tpath:
                 if img.packed_file is not None:
-                    img.unpack(method="USE_ORIGINAL")
+                    img.unpack(method="REMOVE")
 
                 img.filepath = tpath
                 img.reload()
@@ -1072,11 +1082,12 @@ def get_hidden_image(
 
     elif force_reload:
         if img.packed_file is not None:
-            img.unpack(method="USE_ORIGINAL")
+            img.unpack(method="REMOVE")
         img.reload()
         img_to_preview(img)
         image_utils.set_colorspace(img, colorspace)
 
+    pack_ui_image(img)
     return img
 
 
@@ -1089,8 +1100,29 @@ def get_thumbnail(name):
         img = bpy.data.images.load(p, check_existing=True)
         image_utils.set_colorspace(img)
         img.name = name
+    pack_ui_image(img)
 
     return img
+
+
+def get_original_file_size(asset_data: dict) -> Optional[int]:
+    """Get the size of the original asset file, without resolutions, thumbnails or other files.
+
+    Args:
+        asset_data: Asset data, expects `files` with `fileType` and `fileUploadSize` in bytes.
+
+    Returns:
+        Size in bytes of the `blend` file, or of the `zip_file` for add-ons.
+        None if the file or a valid positive integer size is not available.
+    """
+    sizes = {}
+    for f in asset_data.get("files") or []:
+        if not isinstance(f, dict):
+            continue
+        size = f.get("fileUploadSize")
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            sizes.setdefault(f.get("fileType"), size)
+    return sizes.get("blend") or sizes.get("zip_file")
 
 
 def files_size_to_text(size: int) -> str:
@@ -2189,7 +2221,8 @@ def get_addon_blender_compatibility(asset_data):
     """Return (is_compatible, min_str, max_str) for an addon asset.
 
     Reads dictParameters.blenderVersionMin / blenderVersionMax. Missing/None
-    bound means unlimited on that side. Non-addon assets are always compatible.
+    bound means unlimited on that side. The minimum is inclusive and the maximum
+    exclusive, matching Blender extension manifests. Non-addon assets are compatible.
     """
     if not isinstance(asset_data, dict) or asset_data.get("assetType") != "addon":
         return True, None, None
@@ -2199,7 +2232,7 @@ def get_addon_blender_compatibility(asset_data):
     cur = bpy.app.version
     mn = _parse_version_string(min_v)
     mx = _parse_version_string(max_v)
-    if (mn and cur < mn) or (mx and cur > mx):
+    if (mn and cur < mn) or (mx and cur >= mx):
         return False, min_v, max_v
     return True, min_v, max_v
 
