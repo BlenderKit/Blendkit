@@ -216,9 +216,11 @@ class TestLoginTelemetry(unittest.TestCase):
         task = self._run_refresh_error(
             {"refresh_error": True, "retryable": True, "http_status": 503}
         )
-        with mock.patch.object(bkit_oauth, "_schedule_refresh_retry") as retry, \
-                mock.patch.object(bkit_oauth, "clean_login_data") as clean_login_data, \
-                mock.patch.object(bkit_oauth, "logout") as logout:
+        with (
+            mock.patch.object(bkit_oauth, "_schedule_refresh_retry") as retry,
+            mock.patch.object(bkit_oauth, "clean_login_data") as clean_login_data,
+            mock.patch.object(bkit_oauth, "logout") as logout,
+        ):
             bkit_oauth.handle_login_task(task)
 
         retry.assert_called_once()
@@ -233,16 +235,16 @@ class TestLoginTelemetry(unittest.TestCase):
                 "error_code": "invalid_grant",
             }
         )
-        with mock.patch.object(bkit_oauth, "clean_login_data") as clean_login_data, \
-                mock.patch.object(bkit_oauth, "logout") as logout, \
-                mock.patch.object(
-                    bkit_oauth.bpy.ops.wm, "blenderkit_login"
-                ) as login_operator:
+        with (
+            mock.patch.object(bkit_oauth, "clean_login_data") as clean_login_data,
+            mock.patch.object(bkit_oauth, "logout") as logout,
+            mock.patch.object(bkit_oauth.bpy, "ops") as ops,
+        ):
             bkit_oauth.handle_login_task(task)
 
         clean_login_data.assert_called_once()
         logout.assert_not_called()
-        login_operator.assert_called_once_with(
+        ops.wm.blenderkit_login.assert_called_once_with(
             "INVOKE_DEFAULT",
             message="Your Blendkit login expired. Please log in again.",
         )

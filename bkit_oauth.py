@@ -88,7 +88,9 @@ def handle_login_task(task: client_tasks.Task):
     elif task.status == "error":
         result = task.result if isinstance(task.result, dict) else {}
         preferences = bpy.context.preferences.addons[__package__].preferences
-        is_refresh_error = result.get("refresh_error") is True or not preferences.login_attempt
+        is_refresh_error = (
+            result.get("refresh_error") is True or not preferences.login_attempt
+        )
         if is_refresh_error:
             _handle_refresh_error(task, result)
             return
@@ -102,7 +104,11 @@ def handle_login_task(task: client_tasks.Task):
 
 
 def _reset_refresh_state() -> None:
-    global _refresh_in_flight, _refresh_started_at, _refresh_retry_at, _refresh_retry_count
+    global \
+        _refresh_in_flight, \
+        _refresh_started_at, \
+        _refresh_retry_at, \
+        _refresh_retry_count
     _refresh_in_flight = False
     _refresh_started_at = 0.0
     _refresh_retry_at = 0.0
@@ -129,7 +135,9 @@ def _handle_refresh_error(task: client_tasks.Task, result: dict) -> None:
     error_code = str(result.get("error_code", "")).lower()
     details = str(getattr(task, "message_detailed", "") or "")
     message = str(getattr(task, "message", "") or "Token refresh failed")
-    reauth_required = result.get("reauth_required") is True or "invalid_grant" in details.lower()
+    reauth_required = (
+        result.get("reauth_required") is True or "invalid_grant" in details.lower()
+    )
     retryable = result.get("retryable") is True
     if not result.get("refresh_error"):
         retryable = (
@@ -140,7 +148,10 @@ def _handle_refresh_error(task: client_tasks.Task, result: dict) -> None:
 
     client_lib.report_event(
         "token_refresh_failed",
-        {"error_code": error_code or ("invalid_grant" if reauth_required else "unknown")},
+        {
+            "error_code": error_code
+            or ("invalid_grant" if reauth_required else "unknown")
+        },
     )
     if reauth_required:
         clean_login_data()
@@ -152,7 +163,9 @@ def _handle_refresh_error(task: client_tasks.Task, result: dict) -> None:
     else:
         _schedule_refresh_retry()
         if retryable:
-            bk_logger.warning("Token refresh failed temporarily; retry scheduled: %s", message)
+            bk_logger.warning(
+                "Token refresh failed temporarily; retry scheduled: %s", message
+            )
         else:
             reports.add_report(message, type="ERROR", details=details)
 
