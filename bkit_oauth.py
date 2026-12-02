@@ -27,6 +27,7 @@ from urllib.parse import quote as urlquote
 from webbrowser import open_new_tab
 
 import bpy
+import requests
 from bpy.props import BoolProperty
 
 from . import (
@@ -47,8 +48,15 @@ if bpy.app.version >= (4, 2, 0):
 
 CLIENT_ID = "IdFRwa3SGA8eMpzhRVFMg5Ts8sPK93xBjif93x0F"
 REFRESH_RESERVE = 60 * 60 * 24 * 3  # 3 days
+REFRESH_RETRY_BASE = 30
+REFRESH_RETRY_MAX = 15 * 60
+REFRESH_REQUEST_TIMEOUT = 60
 active_authenticator = None
 bk_logger = logging.getLogger(__name__)
+_refresh_in_flight = False
+_refresh_started_at = 0.0
+_refresh_retry_at = 0.0
+_refresh_retry_count = 0
 
 
 def _login_task_event(login_event: str, refresh_event: str) -> str:
@@ -63,8 +71,9 @@ def _login_task_event(login_event: str, refresh_event: str) -> str:
 
 
 def handle_login_task(task: client_tasks.Task):
-    """Handles incoming task of type Login. Writes tokens if it finished successfully, logouts the user on error."""
+    """Handle login and refresh results delivered as login tasks."""
     if task.status == "finished":
+        _reset_refresh_state()
         client_lib.report_event(_login_task_event("login_completed", "token_refreshed"))
         tasks_queue.add_task(
             (
@@ -77,12 +86,88 @@ def handle_login_task(task: client_tasks.Task):
             )
         )
     elif task.status == "error":
+        result = task.result if isinstance(task.result, dict) else {}
+        preferences = bpy.context.preferences.addons[__package__].preferences
+        is_refresh_error = (
+            result.get("refresh_error") is True or not preferences.login_attempt
+        )
+        if is_refresh_error:
+            _handle_refresh_error(task, result)
+            return
+
         client_lib.report_event(
-            _login_task_event("login_failed", "token_refresh_failed"),
+            "login_failed",
             {"message": str(task.message)[:256]},
         )
         logout()
         reports.add_report(task.message, type="ERROR", details=task.message_detailed)
+
+
+def _reset_refresh_state() -> None:
+    global \
+        _refresh_in_flight, \
+        _refresh_started_at, \
+        _refresh_retry_at, \
+        _refresh_retry_count
+    _refresh_in_flight = False
+    _refresh_started_at = 0.0
+    _refresh_retry_at = 0.0
+    _refresh_retry_count = 0
+
+
+def _schedule_refresh_retry() -> None:
+    global _refresh_retry_at, _refresh_retry_count
+    delay = min(
+        REFRESH_RETRY_BASE * (2 ** min(_refresh_retry_count, 10)),
+        REFRESH_RETRY_MAX,
+    )
+    _refresh_retry_count += 1
+    _refresh_retry_at = time.monotonic() + delay
+
+
+def _handle_refresh_error(task: client_tasks.Task, result: dict) -> None:
+    global _refresh_in_flight
+    if not _refresh_in_flight:
+        bk_logger.debug("Ignoring refresh error not initiated by this add-on instance.")
+        return
+
+    _refresh_in_flight = False
+    error_code = str(result.get("error_code", "")).lower()
+    details = str(getattr(task, "message_detailed", "") or "")
+    message = str(getattr(task, "message", "") or "Token refresh failed")
+    reauth_required = (
+        result.get("reauth_required") is True or "invalid_grant" in details.lower()
+    )
+    retryable = result.get("retryable") is True
+    if not result.get("refresh_error"):
+        retryable = (
+            "making request error" in message.lower()
+            or " 429 " in f" {message} "
+            or any(f" {status} " in f" {message} " for status in range(500, 600))
+        )
+
+    client_lib.report_event(
+        "token_refresh_failed",
+        {
+            "error_code": error_code
+            or ("invalid_grant" if reauth_required else "unknown")
+        },
+    )
+    if reauth_required:
+        clean_login_data()
+        _reset_refresh_state()
+        bpy.ops.wm.blenderkit_login(
+            "INVOKE_DEFAULT",
+            message="Your Blendkit login expired. Please log in again.",
+        )
+    else:
+        _schedule_refresh_retry()
+        if retryable:
+            bk_logger.warning(
+                "Token refresh failed temporarily; retry scheduled: %s", message
+            )
+        else:
+            reports.add_report(message, type="ERROR", details=details)
 
 
 # TODO: probably not needed anymore, check if true and remove
@@ -125,6 +210,7 @@ def handle_logout_task(task: client_tasks.Task):
 
 
 def clean_login_data():
+    _reset_refresh_state()
     preferences = bpy.context.preferences.addons[__package__].preferences
     preferences.login_attempt = False
     preferences.api_key_refresh = ""
@@ -191,6 +277,7 @@ def get_system_id() -> str:
 
 
 def write_tokens(auth_token, refresh_token, oauth_response):
+    _reset_refresh_state()
     preferences = bpy.context.preferences.addons[__package__].preferences
     preferences.api_key_timeout = int(time.time() + oauth_response["expires_in"])
     preferences.login_attempt = False
@@ -203,10 +290,17 @@ def write_tokens(auth_token, refresh_token, oauth_response):
         override_extension_draw.clear_repo_cache()
 
 
-def ensure_token_refresh() -> bool:
-    """Check if API token needs refresh, call refresh and return True if so.
-    Otherwise do nothing and return False.
+def ensure_token_refresh(force: bool = False) -> bool:
+    """Start a due token refresh, respecting single-flight and retry backoff.
+
+    Returns True while a refresh request is active so startup can briefly wait
+    for token rotation. A retry in backoff does not block the rest of startup.
     """
+    return _request_token_refresh(force=force)
+
+
+def _request_token_refresh(force: bool) -> bool:
+    global _refresh_in_flight, _refresh_started_at
     preferences = bpy.context.preferences.addons[__package__].preferences  # type: ignore
     if preferences.api_key == "":  # type: ignore
         return False  # not logged in
@@ -215,12 +309,33 @@ def ensure_token_refresh() -> bool:
         # Using manually inserted permanent token
         return False
 
-    if time.time() + REFRESH_RESERVE < preferences.api_key_timeout:  # type: ignore
+    if not force and time.time() + REFRESH_RESERVE < preferences.api_key_timeout:  # type: ignore
         # Token is not old
         return False
 
-    # Token is at the end of life, refresh token exists, it is time to refresh
-    client_lib.refresh_token(preferences.api_key_refresh, preferences.api_key)  # type: ignore
+    now = time.monotonic()
+    if _refresh_in_flight:
+        if now - _refresh_started_at < REFRESH_REQUEST_TIMEOUT:
+            return True
+        _refresh_in_flight = False
+        _schedule_refresh_retry()
+    if now < _refresh_retry_at:
+        return False
+
+    _refresh_in_flight = True
+    _refresh_started_at = now
+    try:
+        response = client_lib.refresh_token(  # type: ignore
+            preferences.api_key_refresh, preferences.api_key
+        )
+        if response is not None:
+            response.raise_for_status()
+    except requests.RequestException as exc:
+        _refresh_in_flight = False
+        _schedule_refresh_retry()
+        bk_logger.warning("Could not request token refresh; retry scheduled: %s", exc)
+        return False
+
     return True
 
 

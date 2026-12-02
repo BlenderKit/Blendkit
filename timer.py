@@ -428,9 +428,7 @@ def task_error_overdrive(task: client_tasks.Task) -> None:
 
         # Invalid token and api_key_refresh present -> trying to refresh the token
         if preferences.api_key_refresh != "":  # type: ignore
-            client_lib.refresh_token(preferences.api_key_refresh, preferences.api_key)  # type: ignore
-            msg = "Invalid API key token. Refreshing the token now. If problem persist, please log-out and log-in."
-            reports.add_report(msg, type="ERROR")
+            bkit_oauth.ensure_token_refresh(force=True)
             return
 
         # Invalid token and no api_key_refresh token -> nothing else we can try...
