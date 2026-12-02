@@ -155,11 +155,18 @@ class TestLoginTelemetry(unittest.TestCase):
     def _run_login_task(self, status, login_attempt):
         task = mock.Mock()
         task.status = status
-        task.result = {"access_token": "at", "refresh_token": "rt"}
+        task.result = (
+            {"refresh_error": True, "retryable": True}
+            if status == "error" and not login_attempt
+            else {"access_token": "at", "refresh_token": "rt"}
+        )
         task.message = "Failed to refresh token: 400"
         task.message_detailed = "details"
         self._prefs().login_attempt = login_attempt
         self.addCleanup(setattr, self._prefs(), "login_attempt", False)
+        if status == "error" and not login_attempt:
+            bkit_oauth._refresh_in_flight = True
+            self.addCleanup(bkit_oauth._reset_refresh_state)
         with (
             mock.patch.object(bkit_oauth.tasks_queue, "add_task") as add_task,
             mock.patch.object(bkit_oauth, "logout"),
@@ -190,5 +197,52 @@ class TestLoginTelemetry(unittest.TestCase):
     def test_error_task_without_login_attempt_is_token_refresh_failed(self):
         report_event, _ = self._run_login_task("error", login_attempt=False)
         report_event.assert_called_once_with(
-            "token_refresh_failed", {"message": "Failed to refresh token: 400"}
+            "token_refresh_failed", {"error_code": "unknown"}
+        )
+
+    def _run_refresh_error(self, result):
+        task = mock.Mock()
+        task.status = "error"
+        task.result = result
+        task.message = "Failed to refresh token"
+        task.message_detailed = ""
+        self._prefs().login_attempt = False
+        self.addCleanup(setattr, self._prefs(), "login_attempt", False)
+        bkit_oauth._refresh_in_flight = True
+        self.addCleanup(bkit_oauth._reset_refresh_state)
+        return task
+
+    def test_transient_refresh_error_preserves_login(self):
+        task = self._run_refresh_error(
+            {"refresh_error": True, "retryable": True, "http_status": 503}
+        )
+        with mock.patch.object(bkit_oauth, "_schedule_refresh_retry") as retry, \
+                mock.patch.object(bkit_oauth, "clean_login_data") as clean_login_data, \
+                mock.patch.object(bkit_oauth, "logout") as logout:
+            bkit_oauth.handle_login_task(task)
+
+        retry.assert_called_once()
+        clean_login_data.assert_not_called()
+        logout.assert_not_called()
+
+    def test_invalid_grant_clears_locally_and_prompts_for_login(self):
+        task = self._run_refresh_error(
+            {
+                "refresh_error": True,
+                "reauth_required": True,
+                "error_code": "invalid_grant",
+            }
+        )
+        with mock.patch.object(bkit_oauth, "clean_login_data") as clean_login_data, \
+                mock.patch.object(bkit_oauth, "logout") as logout, \
+                mock.patch.object(
+                    bkit_oauth.bpy.ops.wm, "blenderkit_login"
+                ) as login_operator:
+            bkit_oauth.handle_login_task(task)
+
+        clean_login_data.assert_called_once()
+        logout.assert_not_called()
+        login_operator.assert_called_once_with(
+            "INVOKE_DEFAULT",
+            message="Your Blendkit login expired. Please log in again.",
         )
