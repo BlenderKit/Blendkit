@@ -64,6 +64,7 @@ class TestAddonVariantPopup(unittest.TestCase):
 
         def execute(operator, context):
             operator.asset_data = parent
+            selections.append(operator.variant_id)
             operator.variant_asset_data = json.dumps(parent)
             for variant_id in ("free", "pro", "free"):
                 operator.variant_id = variant_id
@@ -92,7 +93,7 @@ class TestAddonVariantPopup(unittest.TestCase):
         with patch.object(ui_panels.search, "refresh_addon_variant"):
             result = bpy.ops.wm.blenderkit_variant_popup_probe()
         self.assertEqual(result, {"FINISHED"})
-        self.assertEqual(selections, ["free", "pro", "free"])
+        self.assertEqual(selections, ["NONE", "free", "pro", "free"])
         self.assertEqual(parent["id"], "parent")
 
     def test_details_follow_selected_variant_and_keep_parent_context(self):

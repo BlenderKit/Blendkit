@@ -30,7 +30,7 @@ def variant_enum_items(asset_json):
             variant.get("description", ""),
         )
         for variant in public_variants(json.loads(asset_json or "{}"))
-    ]
+    ] or [("NONE", "No variants available", "", 0)]
 
 
 def variant_summary(asset):
