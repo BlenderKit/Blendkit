@@ -806,3 +806,211 @@ class TestUnlockPanelDependencies(unittest.TestCase):
             ui_panels.unlock_options, sys.modules[ui_panels.unlock_options.__name__]
         )
         self.assertTrue(callable(ui_panels.unlock_options.get_unlock_variant))
+
+
+def _new_hidden_image(test_case, name=".thumbnail_popup_test"):
+    """Create a real bpy image and remove it on cleanup if still alive."""
+    img = bpy.data.images.new(name, 4, 4)
+    img_name = img.name
+
+    def cleanup():
+        leftover = bpy.data.images.get(img_name)
+        if leftover is not None:
+            bpy.data.images.remove(leftover)
+
+    test_case.addCleanup(cleanup)
+    return img
+
+
+def _removed_image(test_case):
+    """Return a reference to an image that was removed from bpy.data."""
+    img = _new_hidden_image(test_case, ".thumbnail_popup_removed")
+    bpy.data.images.remove(img)
+    return img
+
+
+class _FakePopup:
+    """Plain object carrying AssetPopupCard's image methods.
+
+    The real operator cannot be instantiated outside of Blender's operator
+    machinery, so the methods under test are borrowed from the class.
+    """
+
+    _schedule_image_reload = ui_panels.AssetPopupCard._schedule_image_reload
+    _reload_images = ui_panels.AssetPopupCard._reload_images
+    _get_active_thumbnail = ui_panels.AssetPopupCard._get_active_thumbnail
+    _has_additional_thumbnails = ui_panels.AssetPopupCard._has_additional_thumbnails
+    draw_thumbnail_box = ui_panels.AssetPopupCard.draw_thumbnail_box
+    draw_author = ui_panels.AssetPopupCard.draw_author
+
+    def __init__(self, **attrs):
+        # private asset with no ratings: draw_thumbnail_box skips the ratings part
+        self.asset_data = {
+            "id": "asset",
+            "author": {"id": "7"},
+            "isPrivate": True,
+            "ratingsCount": {},
+        }
+        self.__dict__.update(attrs)
+
+
+class TestProtectedImages(unittest.TestCase):
+    """Popup images stay protected from cleanup for a while after a draw."""
+
+    def setUp(self):
+        saved = dict(ui_panels._protected_images)
+        ui_panels._protected_images.clear()
+        self.addCleanup(ui_panels._protected_images.update, saved)
+        self.addCleanup(ui_panels._protected_images.clear)
+
+    def test_drawn_image_is_protected(self):
+        img = _new_hidden_image(self)
+        ui_panels.protect_image(img)
+        self.assertTrue(ui_panels.is_image_protected(img.name))
+
+    def test_unknown_image_is_not_protected(self):
+        self.assertFalse(ui_panels.is_image_protected(".thumbnail_never_drawn"))
+
+    def test_protection_expires_after_ttl(self):
+        img = _new_hidden_image(self)
+        with patch.object(ui_panels.time, "time", return_value=1000.0):
+            ui_panels.protect_image(img)
+        ttl = ui_panels.PROTECTED_IMAGE_TTL
+        with patch.object(ui_panels.time, "time", return_value=1000.0 + ttl - 1):
+            self.assertTrue(ui_panels.is_image_protected(img.name))
+        with patch.object(ui_panels.time, "time", return_value=1000.0 + ttl):
+            self.assertFalse(ui_panels.is_image_protected(img.name))
+
+    def test_prune_drops_only_expired_entries(self):
+        ttl = ui_panels.PROTECTED_IMAGE_TTL
+        ui_panels._protected_images.update({"old": 0.0, "fresh": ttl})
+        with patch.object(ui_panels.time, "time", return_value=ttl + 1):
+            ui_panels.prune_protected_images()
+        self.assertEqual(list(ui_panels._protected_images), ["fresh"])
+
+
+class TestImageAlive(unittest.TestCase):
+    def test_none_is_not_alive(self):
+        self.assertFalse(ui_panels.image_alive(None))
+
+    def test_existing_image_is_alive(self):
+        self.assertTrue(ui_panels.image_alive(_new_hidden_image(self)))
+
+    def test_removed_image_is_not_alive(self):
+        self.assertFalse(ui_panels.image_alive(_removed_image(self)))
+
+
+class TestPopupDrawWithRemovedImages(unittest.TestCase):
+    """Drawing must not raise ReferenceError when cleanup removed an image."""
+
+    def setUp(self):
+        saved = dict(ui_panels._protected_images)
+        self.addCleanup(ui_panels._protected_images.update, saved)
+        self.addCleanup(ui_panels._protected_images.clear)
+
+    def test_thumbnail_box_shows_placeholder_and_schedules_reload(self):
+        popup = _FakePopup(img=_removed_image(self))
+        layout = Mock()
+        with patch.object(_FakePopup, "_schedule_image_reload") as schedule:
+            popup.draw_thumbnail_box(layout)
+        schedule.assert_called_once_with()
+        layout.box.return_value.label.assert_any_call(text="Loading thumbnail...")
+        layout.box.return_value.template_icon.assert_not_called()
+
+    def test_thumbnail_box_protects_live_image(self):
+        # stand-in image: a real Image.gl_touch() needs a GPU, which
+        # background-mode Blender does not have
+        img = SimpleNamespace(
+            name=".thumbnail_popup_live", preview=SimpleNamespace(icon_id=1)
+        )
+        img.gl_touch = Mock()
+        popup = _FakePopup(img=img)
+        layout = Mock()
+        with patch.object(_FakePopup, "_schedule_image_reload") as schedule:
+            popup.draw_thumbnail_box(layout)
+        schedule.assert_not_called()
+        img.gl_touch.assert_called_once_with()
+        layout.box.return_value.template_icon.assert_called_once()
+        self.assertTrue(ui_panels.is_image_protected(img.name))
+
+    def test_author_without_removed_avatar_draws_and_schedules_reload(self):
+        popup = _FakePopup(gimg=_removed_image(self))
+        author = Mock(aboutMe="hi", aboutMeUrl=None, socialNetworks=[], id="7")
+        layout = Mock()
+        with patch.dict(ui_panels.global_vars.BKIT_AUTHORS, {7: author}):
+            with patch.object(ui_panels.utils, "label_multiline"):
+                with patch.object(ui_panels.utils, "user_is_owner", return_value=False):
+                    with patch.object(
+                        ui_panels.icons,
+                        "icon_collections",
+                        {"main": {"logo": SimpleNamespace(icon_id=0)}},
+                    ):
+                        with patch.object(
+                            _FakePopup, "_schedule_image_reload"
+                        ) as schedule:
+                            popup.draw_author(bpy.context, layout)
+        schedule.assert_called_once_with()
+        author_box = layout.row.return_value.box.return_value
+        author_box.split.assert_not_called()
+
+
+class TestPopupImageReload(unittest.TestCase):
+    def test_reload_replaces_removed_images(self):
+        popup = _FakePopup(
+            img=_removed_image(self),
+            full_photo_thumbnail=_removed_image(self),
+            gimg=_removed_image(self),
+        )
+        new_img = _new_hidden_image(self, ".thumbnail_popup_new")
+        new_photo = _new_hidden_image(self, ".thumbnail_popup_photo")
+        new_gimg = _new_hidden_image(self, ".popup_gravatar")
+        author = SimpleNamespace(gravatarImg="/tmp/g.jpg", gravatarHash="hash")
+        with patch.dict(ui_panels.global_vars.BKIT_AUTHORS, {7: author}):
+            with patch.object(
+                ui_panels.ui, "get_large_thumbnail_image", return_value=new_img
+            ):
+                with patch.object(
+                    ui_panels.ui, "get_full_photo_thumbnail", return_value=new_photo
+                ):
+                    with patch.object(
+                        ui_panels.utils, "get_hidden_image", return_value=new_gimg
+                    ):
+                        with patch.object(ui_panels.utils, "img_to_preview"):
+                            popup._reload_images()
+        self.assertIs(popup.img, new_img)
+        self.assertIs(popup.full_photo_thumbnail, new_photo)
+        self.assertIs(popup.gimg, new_gimg)
+
+    def test_reload_keeps_live_images(self):
+        img = _new_hidden_image(self)
+        popup = _FakePopup(img=img)
+        with patch.object(ui_panels.ui, "get_large_thumbnail_image") as getter:
+            popup._reload_images()
+        getter.assert_not_called()
+        self.assertIs(popup.img, img)
+
+    def test_reload_drops_avatar_when_author_is_gone(self):
+        popup = _FakePopup(img=_new_hidden_image(self), gimg=_removed_image(self))
+        with patch.dict(ui_panels.global_vars.BKIT_AUTHORS, {}, clear=True):
+            popup._reload_images()
+        self.assertFalse(hasattr(popup, "gimg"))
+
+    def test_schedule_registers_one_timer_until_it_runs(self):
+        popup = _FakePopup()
+        with patch.object(ui_panels.bpy.app.timers, "register") as register:
+            popup._schedule_image_reload()
+            popup._schedule_image_reload()
+        register.assert_called_once()
+        callback = register.call_args.args[0]
+        with patch.object(_FakePopup, "_reload_images") as reload:
+            self.assertIsNone(callback())
+        reload.assert_called_once_with()
+        self.assertFalse(popup._image_reload_pending)
+
+    def test_scheduled_reload_ignores_closed_popup(self):
+        popup = _FakePopup()
+        with patch.object(ui_panels.bpy.app.timers, "register") as register:
+            popup._schedule_image_reload()
+        callback = register.call_args.args[0]
+        with patch.object(_FakePopup, "_reload_images", side_effect=ReferenceError):
+            self.assertIsNone(callback())

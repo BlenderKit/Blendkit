@@ -30,7 +30,7 @@ import requests
 # "blenderkit" is unreliable when several blenderkit* add-ons are enabled.
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
-from . import client_tasks, global_vars, timer
+from . import client_tasks, global_vars, timer, ui_panels
 
 
 def make_task(task_type="search", status="finished", data=None, result=None):
@@ -417,3 +417,60 @@ class TestHandleTaskDispatch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTimerImageCleanup(unittest.TestCase):
+    """Images drawn by an open popup survive cleanup until protection expires."""
+
+    def setUp(self):
+        self.ui_panels = ui_panels
+        saved = dict(ui_panels._protected_images)
+        ui_panels._protected_images.clear()
+        self.addCleanup(ui_panels._protected_images.update, saved)
+        self.addCleanup(ui_panels._protected_images.clear)
+
+    def run_cleanup(self, images, now):
+        with mock.patch.object(timer.bpy, "data", SimpleNamespace(images=images)):
+            with mock.patch.object(self.ui_panels.time, "time", return_value=now):
+                return timer.timer_image_cleanup()
+
+    def unused_thumbnail(self, name):
+        return SimpleNamespace(name=name, filepath="", has_data=False, users=0)
+
+    def test_removes_unused_unprotected_thumbnail(self):
+        img = self.unused_thumbnail(".thumbnail_unused")
+        images = list([img])
+        self.assertEqual(self.run_cleanup(images, now=1000.0), 60)
+        self.assertNotIn(img, images)
+
+    def test_keeps_drawn_image_across_several_cleanup_runs(self):
+        """Regression: protection used to be cleared after every cleanup run,
+        so an idle popup lost its images on the second run (ReferenceError)."""
+        img = self.unused_thumbnail(".thumbnail_in_popup")
+        images = list([img])
+        with mock.patch.object(self.ui_panels.time, "time", return_value=1000.0):
+            self.ui_panels.protect_image(img)
+        self.run_cleanup(images, now=1060.0)
+        self.run_cleanup(images, now=1120.0)
+        self.assertIn(img, images)
+
+    def test_removes_drawn_image_after_protection_expires(self):
+        img = self.unused_thumbnail(".thumbnail_stale")
+        images = list([img])
+        with mock.patch.object(self.ui_panels.time, "time", return_value=1000.0):
+            self.ui_panels.protect_image(img)
+        self.run_cleanup(images, now=1000.0 + self.ui_panels.PROTECTED_IMAGE_TTL)
+        self.assertNotIn(img, images)
+        self.assertNotIn(img.name, self.ui_panels._protected_images)
+
+    def test_keeps_images_with_users_or_data(self):
+        used = SimpleNamespace(
+            name=".thumbnail_a", filepath="", has_data=False, users=1
+        )
+        loaded = SimpleNamespace(
+            name=".thumbnail_b", filepath="", has_data=True, users=0
+        )
+        other = SimpleNamespace(name="Texture", filepath="", has_data=False, users=0)
+        images = list([used, loaded, other])
+        self.run_cleanup(images, now=1000.0)
+        self.assertEqual(len(images), 3)
