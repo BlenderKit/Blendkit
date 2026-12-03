@@ -138,6 +138,8 @@ class TestAddonVariantSearch(unittest.TestCase):
         with (
             patch.object(search.bpy, "context", context),
             patch.object(search, "get_search_simple", return_value=[original]) as query,
+            patch.object(search.utils, "profile_is_validator", return_value=False),
+            patch.object(search.utils, "user_is_owner", return_value=False),
         ):
             search.restore_addon_variant_metadata([parent, model])
         query.assert_called_once_with(
@@ -149,7 +151,12 @@ class TestAddonVariantSearch(unittest.TestCase):
         self.assertNotIn("structure", model)
 
     def test_current_client_metadata_does_not_trigger_extra_request(self):
-        with patch.object(search, "get_search_simple") as query:
+        with (
+            patch.object(search, "get_search_simple") as query,
+            patch.object(search.utils, "profile_is_validator", return_value=False),
+            patch.object(search.utils, "user_is_owner", return_value=False),
+            patch.object(search.client_lib, "blocking_request") as request,
+        ):
             search.restore_addon_variant_metadata(
                 [
                     {
@@ -161,6 +168,126 @@ class TestAddonVariantSearch(unittest.TestCase):
                 ]
             )
         query.assert_not_called()
+        request.assert_not_called()
+
+    def test_privileged_search_restores_variants_from_asset_detail(self):
+        for validator in (False, True):
+            for variants in (None, [], [{"id": "published"}]):
+                with self.subTest(validator=validator, variants=variants):
+                    parent = {
+                        "id": "parent",
+                        "assetBaseId": "parent-base",
+                        "assetType": "addon",
+                        "structure": "variant_parent",
+                        "canDownload": False,
+                        "verificationStatus": "uploaded",
+                        "tooltip_data": {},
+                    }
+                    if variants is not None:
+                        parent["variants"] = variants
+                    context = Mock()
+                    context.preferences.addons = {
+                        search.__package__: Mock(preferences=Mock(api_key="test-key"))
+                    }
+                    children = [{"id": "free", "isFree": True}, {"id": "paid"}]
+                    response = Mock()
+                    response.json.return_value = {
+                        "id": "parent",
+                        "variants": children,
+                        "canDownload": True,
+                    }
+                    with (
+                        patch.object(search.bpy, "context", context),
+                        patch.object(
+                            search.utils, "profile_is_validator", return_value=validator
+                        ),
+                        patch.object(
+                            search.utils, "user_is_owner", return_value=not validator
+                        ),
+                        patch.object(
+                            search.utils,
+                            "get_headers",
+                            return_value={"Authorization": "test"},
+                        ),
+                        patch.object(
+                            search.client_lib, "blocking_request", return_value=response
+                        ) as request,
+                        patch.object(search, "get_search_simple") as query,
+                    ):
+                        search.restore_addon_variant_metadata([parent])
+                    request.assert_called_once_with(
+                        f"{search.paths.BLENDKIT_API}/assets/parent/",
+                        "GET",
+                        {"Authorization": "test"},
+                    )
+                    response.raise_for_status.assert_called_once()
+                    query.assert_not_called()
+                    self.assertIs(parent["variants"], children)
+                    self.assertEqual(parent["id"], "parent")
+                    self.assertFalse(parent["canDownload"])
+                    self.assertEqual(parent["verificationStatus"], "uploaded")
+                    self.assertNotIn("tooltip_data", parent)
+                    owner = types.SimpleNamespace(
+                        open_mini_asset_bar=Mock(), select_mini_variant=Mock()
+                    )
+                    with patch.object(
+                        search, "get_search_results", return_value=[parent]
+                    ):
+                        search.asset_bar_op.BlenderKitAssetBarOperator.show_variant_picker(
+                            owner, types.SimpleNamespace(asset_index=0)
+                        )
+                    picker_assets = owner.open_mini_asset_bar.call_args.args[0]
+                    self.assertEqual(
+                        [asset["id"] for asset in picker_assets], ["free", "paid"]
+                    )
+
+    def test_unprivileged_parent_does_not_request_asset_detail(self):
+        parent = {
+            "id": "parent",
+            "assetType": "addon",
+            "structure": "variant_parent",
+        }
+        with (
+            patch.object(search.utils, "profile_is_validator", return_value=False),
+            patch.object(search.utils, "user_is_owner", return_value=False),
+            patch.object(search.client_lib, "blocking_request") as request,
+        ):
+            search.restore_addon_variant_metadata([parent])
+        request.assert_not_called()
+        self.assertNotIn("variants", parent)
+
+    def test_variant_detail_failure_preserves_search_data_and_logs_error(self):
+        parent = {
+            "id": "parent",
+            "assetType": "addon",
+            "structure": "variant_parent",
+            "variants": [{"id": "published"}],
+        }
+        context = Mock()
+        context.preferences.addons = {
+            search.__package__: Mock(preferences=Mock(api_key="test-key"))
+        }
+        for failure in ("invalid-detail", "http-error"):
+            with self.subTest(failure=failure):
+                response = Mock()
+                response.json.return_value = {"id": "another-parent", "variants": []}
+                if failure == "http-error":
+                    response.raise_for_status.side_effect = search.RequestException(
+                        "Forbidden"
+                    )
+                with (
+                    patch.object(search.bpy, "context", context),
+                    patch.object(
+                        search.utils, "profile_is_validator", return_value=True
+                    ),
+                    patch.object(
+                        search.client_lib, "blocking_request", return_value=response
+                    ),
+                    self.assertLogs(search.bk_logger, level="WARNING") as logs,
+                ):
+                    search.restore_addon_variant_metadata([parent])
+                self.assertEqual(parent["variants"], [{"id": "published"}])
+                self.assertIn("parent", logs.output[0])
 
     def test_nested_variant_prices_use_version_uuid(self):
         parent = {"id": "parent", "variants": [{"id": "free"}, {"id": "paid"}]}

@@ -32,6 +32,7 @@ import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
+from requests.exceptions import RequestException
 
 from . import (
     categories,
@@ -439,6 +440,7 @@ def _inject_user_price_data(assets: list[dict]) -> None:
 
 
 def restore_addon_variant_metadata(assets):
+    """Restore client metadata and privileged variants absent from indexed search."""
     candidates = [
         asset
         for asset in assets
@@ -446,24 +448,58 @@ def restore_addon_variant_metadata(assets):
         and "structure" not in asset
         and asset.get("id")
     ]
-    if not candidates:
+    if candidates:
+        try:
+            preferences = bpy.context.preferences.addons[__package__].preferences
+            results = get_search_simple(
+                {"asset_id": ",".join(asset["id"] for asset in candidates)},
+                page_size=len(candidates),
+                max_results=len(candidates),
+                api_key=preferences.api_key,
+            )
+            by_id = {asset["id"]: asset for asset in results}
+            for asset in candidates:
+                original = by_id.get(asset["id"], {})
+                for key in ("structure", "variants"):
+                    if key in original:
+                        asset[key] = original[key]
+        except Exception as exc:
+            bk_logger.warning("Failed to restore add-on variant metadata: %s", exc)
+
+    parents = [
+        asset
+        for asset in assets
+        if asset.get("assetType") == "addon"
+        and asset.get("structure") == "variant_parent"
+        and asset.get("id")
+    ]
+    if not parents:
         return
-    try:
-        preferences = bpy.context.preferences.addons[__package__].preferences
-        results = get_search_simple(
-            {"asset_id": ",".join(asset["id"] for asset in candidates)},
-            page_size=len(candidates),
-            max_results=len(candidates),
-            api_key=preferences.api_key,
-        )
-        by_id = {asset["id"]: asset for asset in results}
-        for asset in candidates:
-            original = by_id.get(asset["id"], {})
-            for key in ("structure", "variants"):
-                if key in original:
-                    asset[key] = original[key]
-    except Exception as exc:
-        bk_logger.warning("Failed to restore add-on variant metadata: %s", exc)
+    validator = utils.profile_is_validator()
+    for parent in parents:
+        if not validator and not utils.user_is_owner(parent):
+            continue
+        try:
+            preferences = bpy.context.preferences.addons[__package__].preferences
+            response = client_lib.blocking_request(
+                f"{paths.BLENDKIT_API}/assets/{parent['id']}/",
+                "GET",
+                utils.get_headers(preferences.api_key),
+            )
+            response.raise_for_status()
+            detail = response.json()
+            if (
+                not isinstance(detail, dict)
+                or detail.get("id") != parent["id"]
+                or not isinstance(detail.get("variants"), list)
+            ):
+                raise ValueError("Asset detail has invalid variant metadata")
+            parent["variants"] = detail["variants"]
+            parent.pop("tooltip_data", None)
+        except (RequestException, ValueError) as exc:
+            bk_logger.warning(
+                "Failed to retrieve variants for add-on %s: %s", parent["id"], exc
+            )
 
 
 def refresh_addon_variant(parent, variant_id):

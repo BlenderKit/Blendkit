@@ -29,6 +29,13 @@ Browse and download a selection of assets for free without an account. A free ac
 
 For more information, see the [Blendkit documentation](https://github.com/BlenderKit/blenderkit/wiki).
 
+### Add-on variants
+
+Click an add-on's variant-count badge or thumbnail to open its mini asset bar.
+For owners and validators, the add-on retrieves variant metadata from the
+authenticated asset-detail API so unpublished variants omitted from search can
+still be inspected. Validation status remains shared on the parent asset.
+
 ## Download troubleshooting
 
 Download errors show the asset name, the reported reason and the last known
