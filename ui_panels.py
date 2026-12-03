@@ -106,6 +106,7 @@ def image_alive(img: Any) -> bool:
         return False
     return True
 
+
 # Maximum length for manufacturer labels before truncation (e.g. "Ford motor company")
 MAX_MANUFACTURER_LABEL_LEN = 17
 
