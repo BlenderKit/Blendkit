@@ -5046,12 +5046,13 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             self.button_scroll_up.visible = False
             return
 
+        total_count = sro["count"] if sro is not None else len(sr)
         self.scroll_offset = min(self.scroll_offset, self._aligned_max_offset(len(sr)))
         self.scroll_offset = max(self.scroll_offset, 0)
         # only update if scroll offset actually changed, otherwise this is unnecessary
 
         if (
-            sro["count"] > len(sr)
+            total_count > len(sr)
             and len(sr) - self.scroll_offset
             < (self.wcount * self.hcount) + SEARCH_PREFETCH_LOOKAHEAD
         ):
@@ -5062,7 +5063,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         else:
             self.button_scroll_down.visible = True
 
-        if self.scroll_offset >= self._aligned_max_offset(sro["count"]):
+        if self.scroll_offset >= self._aligned_max_offset(total_count):
             self.button_scroll_up.visible = False
         else:
             self.button_scroll_up.visible = True
