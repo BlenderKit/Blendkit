@@ -7,6 +7,7 @@ from ..asset_bar.mini_asset_bar import (
     MiniAssetBar,
     fit_label,
     mini_bar_layout,
+    mini_bar_vertical_layout,
     price_bubble_style,
 )
 
@@ -107,6 +108,7 @@ class TestMiniAssetBarLayout(unittest.TestCase):
         self.assertEqual(mini.call_args.kwargs["text_size"], 24)
         self.assertIs(mini.call_args.kwargs["on_hover"], owner.hover_mini_asset)
         self.assertIs(mini.call_args.kwargs["on_hover_exit"], owner.exit_mini_asset)
+        self.assertIsNone(mini.call_args.kwargs["anchor"])
         self.assertEqual(
             mini.call_args.kwargs["corner_radius"], asset_bar_op.ROUNDING_RADIUS
         )
@@ -237,6 +239,65 @@ class TestMiniAssetBarLayout(unittest.TestCase):
             self.assertGreaterEqual(top, 8)
             self.assertLessEqual(left + width, 1192)
             self.assertLessEqual(top + height, 792)
+
+    def test_vertical_layout_covers_anchor_tile_in_one_column(self):
+        left, top, width, height, columns, rows = mini_bar_vertical_layout(
+            3, 100, 1200, 800, 300, 120
+        )
+        self.assertEqual((columns, rows), (1, 3))
+        self.assertEqual(width, 116)
+        self.assertEqual(left + 8, 300)
+        self.assertEqual(top + 28, 120)
+        self.assertTrue(left <= 350 <= left + width)
+        self.assertTrue(top <= 170 <= top + height)
+
+    def test_vertical_layout_scrolls_when_too_tall_and_stays_on_screen(self):
+        left, top, width, height, columns, rows = mini_bar_vertical_layout(
+            20, 100, 1200, 500, 1150, 400
+        )
+        self.assertEqual(columns, 1)
+        self.assertLess(rows, 20)
+        self.assertLessEqual(top + height, 492)
+        self.assertLessEqual(left + width, 1192)
+        self.assertTrue(top <= 450 <= top + height)
+
+    def test_tiles_show_price_but_not_repeated_name(self):
+        context = Mock()
+        context.region.width = 1000
+        context.area.height = 800
+        with (
+            patch.object(asset_bar_op.bpy, "context", context),
+            patch.object(asset_bar_op.gpu.shader, "from_builtin"),
+            patch.object(asset_bar_op.BL_UI_Widget, "_ensure_panel_batch"),
+            patch.object(
+                asset_bar_op.ui_bgl,
+                "get_text_size",
+                side_effect=lambda font, text, size: (len(text) * 6, size),
+            ),
+        ):
+            mini = MiniAssetBar(
+                context,
+                [
+                    {"displayName": "Variant A", "isFree": True},
+                    {"displayName": "Variant B", "isFree": True},
+                ],
+                "Parent",
+                180,
+                172,
+                400,
+                300,
+                Mock(),
+                Mock(),
+                anchor=(200, 100),
+            )
+        texts = [getattr(widget, "text", None) for widget in mini.widgets]
+        self.assertEqual(texts.count("Parent"), 1)
+        self.assertNotIn("Variant A", texts)
+        self.assertNotIn("Variant B", texts)
+        self.assertTrue(mini.vertical)
+        self.assertEqual(mini.rect[4], 1)
+        self.assertEqual(mini.buttons[0].x, 200)
+        self.assertEqual(mini.buttons[0].y, 100)
 
     def test_large_collection_uses_bounded_grid(self):
         left, top, width, height, columns, rows = mini_bar_layout(
@@ -394,8 +455,8 @@ class TestMiniAssetBarEvents(unittest.TestCase):
             warning_color=(1, 0, 0, 1),
             caution_color=(1, 1, 0, 1),
         )
-        operator.show_asset_tooltip = lambda widget, data: (
-            operator_class.show_asset_tooltip(operator, widget, data)
+        operator.show_asset_tooltip = lambda widget, data, **kwargs: (
+            operator_class.show_asset_tooltip(operator, widget, data, **kwargs)
         )
         asset = {
             "id": "pro",
@@ -460,6 +521,84 @@ class TestMiniAssetBarEvents(unittest.TestCase):
         self.assertEqual(operator.active_index, 12)
         self.assertEqual(ui.active_index, 12)
 
+    def test_hovering_variant_parent_opens_vertical_bar(self):
+        ui = SimpleNamespace(active_index=-1)
+        context = SimpleNamespace(window_manager=SimpleNamespace(blenderkitUI=ui))
+        parent = {
+            "assetType": "addon",
+            "structure": "variant_parent",
+            "variants": [{"id": "free"}, {"id": "pro"}],
+        }
+        owner = SimpleNamespace(active_index=-1, show_variant_picker=Mock())
+        with (
+            patch.object(asset_bar_op.bpy, "context", context),
+            patch.object(
+                asset_bar_op.search,
+                "get_search_results",
+                return_value=[parent, {"assetType": "model"}],
+            ),
+        ):
+            opened = asset_bar_op.BlenderKitAssetBarOperator.open_variants_on_hover(
+                owner, 0
+            )
+            regular = asset_bar_op.BlenderKitAssetBarOperator.open_variants_on_hover(
+                owner, 1
+            )
+        self.assertTrue(opened)
+        self.assertFalse(regular)
+        self.assertEqual(owner.show_variant_picker.call_count, 1)
+        call = owner.show_variant_picker.call_args
+        self.assertEqual(call.args[0].asset_index, 0)
+        self.assertEqual(ui.active_index, 0)
+
+    def test_hover_opened_bar_dims_main_bar_behind_tiles(self):
+        context = Mock()
+        context.area.height = 800
+        owner = SimpleNamespace(
+            context=context,
+            close_mini_asset_bar=Mock(),
+            hide_tooltip=Mock(),
+            badge_tooltip=Mock(),
+            hover_mini_asset=Mock(),
+            exit_mini_asset=Mock(),
+            raise_tooltip=Mock(),
+            button_size=180,
+            thumb_size=172,
+            free_button_text_size=24,
+            mouse_x=400,
+            mouse_y=500,
+            widgets=[],
+            other_button_size=32,
+            panel=Mock(x_screen=0, y_screen=32, width=900, height=360),
+        )
+        with (
+            patch.object(asset_bar_op, "MiniAssetBar") as mini,
+            patch.object(asset_bar_op, "BL_UI_Widget") as widget,
+            patch.object(asset_bar_op, "region_redraw"),
+        ):
+            mini.return_value.widgets = ["tile"]
+            asset_bar_op.BlenderKitAssetBarOperator.open_mini_asset_bar(
+                owner, [{"id": "v"}], "Variants", Mock(), anchor=(10, 20)
+            )
+        dim = widget.return_value
+        self.assertEqual(owner.widgets, [dim, "tile"])
+        self.assertIs(owner._mini_asset_bar_dim, dim)
+        self.assertEqual(dim.bg_color, (0.0, 0.0, 0.0, 0.0))
+        self.assertEqual(owner._mini_dim_target, asset_bar_op.MINI_BAR_DIM_ALPHA)
+        self.assertEqual(mini.call_args.kwargs["anchor"], (10, 20))
+
+    def test_variant_tooltip_is_placed_beside_vertical_bar(self):
+        operator = SimpleNamespace(
+            show_tooltip=Mock(),
+            show_asset_tooltip=Mock(),
+            mini_asset_bar=SimpleNamespace(vertical=True, rect=(1, 2, 3, 4, 1, 2)),
+        )
+        widget = SimpleNamespace(asset_data={"id": "v"})
+        asset_bar_op.BlenderKitAssetBarOperator.hover_mini_asset(operator, widget)
+        operator.show_asset_tooltip.assert_called_once_with(
+            widget, widget.asset_data, beside=(1, 2, 3, 4, 1, 2)
+        )
+
     def test_parent_click_always_opens_mini_bar_not_install_dialog(self):
         owner = SimpleNamespace(scroll_offset=0, show_variant_picker=Mock())
         widget = SimpleNamespace(button_index=0)
@@ -490,14 +629,109 @@ class TestMiniAssetBarEvents(unittest.TestCase):
             widgets=[main, dim, overlay],
             mini_asset_bar=SimpleNamespace(widgets=[overlay]),
             _mini_asset_bar_dim=dim,
+            _mini_dim_target=asset_bar_op.MINI_BAR_DIM_ALPHA,
             hide_tooltip=Mock(),
         )
         with patch.object(asset_bar_op, "region_redraw"):
             asset_bar_op.BlenderKitAssetBarOperator.close_mini_asset_bar(owner)
-        self.assertEqual(owner.widgets, [main])
+        # The dim stays and fades out; the mini bar widgets are gone at once.
+        self.assertEqual(owner.widgets, [main, dim])
         self.assertIsNone(owner.mini_asset_bar)
-        self.assertIsNone(owner._mini_asset_bar_dim)
+        self.assertIs(owner._mini_asset_bar_dim, dim)
+        self.assertEqual(owner._mini_dim_target, 0.0)
         owner.hide_tooltip.assert_called_once()
+
+    def test_immediate_close_removes_dim_too(self):
+        main, overlay, dim = object(), object(), object()
+        owner = SimpleNamespace(
+            widgets=[main, dim, overlay],
+            mini_asset_bar=SimpleNamespace(widgets=[overlay]),
+            _mini_asset_bar_dim=dim,
+            hide_tooltip=Mock(),
+        )
+        with patch.object(asset_bar_op, "region_redraw"):
+            asset_bar_op.BlenderKitAssetBarOperator.close_mini_asset_bar(
+                owner, immediate=True
+            )
+        self.assertEqual(owner.widgets, [main])
+        self.assertIsNone(owner._mini_asset_bar_dim)
+
+    def test_dim_fades_in_smoothly_and_settles(self):
+        dim = SimpleNamespace(bg_color=(0.0, 0.0, 0.0, 0.0))
+        owner = SimpleNamespace(
+            widgets=[dim],
+            _mini_asset_bar_dim=dim,
+            _mini_dim_target=asset_bar_op.MINI_BAR_DIM_ALPHA,
+            _mini_dim_last_tick=0.0,
+        )
+        tick = asset_bar_op.BlenderKitAssetBarOperator.mini_bar_dim_tick
+        alphas = []
+        with patch.object(asset_bar_op, "region_redraw"):
+            for frame in range(40):
+                tick(owner, 100 + frame / 60)
+                alphas.append(dim.bg_color[3])
+        self.assertEqual(alphas[0], 0.0)
+        self.assertGreater(alphas[1], 0.0)
+        self.assertLess(alphas[1], asset_bar_op.MINI_BAR_DIM_ALPHA / 2)
+        self.assertEqual(alphas, sorted(alphas))
+        self.assertEqual(alphas[-1], asset_bar_op.MINI_BAR_DIM_ALPHA)
+
+    def test_dim_fade_out_removes_widget_when_transparent(self):
+        main = object()
+        dim = SimpleNamespace(bg_color=(0.0, 0.0, 0.0, 0.7))
+        owner = SimpleNamespace(
+            widgets=[main, dim],
+            _mini_asset_bar_dim=dim,
+            _mini_dim_target=0.0,
+            _mini_dim_last_tick=0.0,
+        )
+        tick = asset_bar_op.BlenderKitAssetBarOperator.mini_bar_dim_tick
+        with patch.object(asset_bar_op, "region_redraw"):
+            for frame in range(60):
+                tick(owner, 100 + frame / 60)
+        self.assertEqual(owner.widgets, [main])
+        self.assertIsNone(owner._mini_asset_bar_dim)
+
+    def test_reopening_reuses_fading_dim_without_resetting_darkness(self):
+        context = Mock()
+        context.area.height = 800
+        fading = SimpleNamespace(bg_color=(0.0, 0.0, 0.0, 0.4))
+        owner = SimpleNamespace(
+            context=context,
+            close_mini_asset_bar=Mock(),
+            hide_tooltip=Mock(),
+            badge_tooltip=Mock(),
+            hover_mini_asset=Mock(),
+            exit_mini_asset=Mock(),
+            raise_tooltip=Mock(),
+            button_size=180,
+            thumb_size=172,
+            free_button_text_size=24,
+            mouse_x=400,
+            mouse_y=500,
+            widgets=["main", fading],
+            _mini_asset_bar_dim=fading,
+            _mini_dim_target=0.0,
+        )
+        with (
+            patch.object(asset_bar_op, "MiniAssetBar") as mini,
+            patch.object(asset_bar_op, "BL_UI_Widget") as widget,
+            patch.object(asset_bar_op, "region_redraw"),
+        ):
+            mini.return_value.widgets = ["tile"]
+            asset_bar_op.BlenderKitAssetBarOperator.open_mini_asset_bar(
+                owner, [{"id": "v"}], "Variants", Mock()
+            )
+        widget.assert_not_called()
+        self.assertEqual(owner.widgets, ["main", fading, "tile"])
+        self.assertEqual(fading.bg_color[3], 0.4)
+        self.assertEqual(owner._mini_dim_target, asset_bar_op.MINI_BAR_DIM_ALPHA)
+
+    def test_ease_toward_is_frame_rate_independent(self):
+        ease = asset_bar_op.ease_toward
+        one_step = ease(0.0, 1.0, 10.0, 0.1)
+        two_steps = ease(ease(0.0, 1.0, 10.0, 0.05), 1.0, 10.0, 0.05)
+        self.assertAlmostEqual(one_step, two_steps)
 
     def owner(self, inside=True):
         mini = Mock()

@@ -25,7 +25,7 @@ import time
 from collections import Counter
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Union
+from typing import Any, Callable, Dict, Optional, Union
 
 import blf
 import bpy
@@ -201,6 +201,13 @@ SCROLL_BUFFER_COLS = 6  # single-row mode: extra cols on each side
 SCROLL_INDICATOR_THICKNESS_PX = 3  # track / thumb thickness
 SCROLL_INDICATOR_MIN_THUMB_PX = 8  # min thumb length so it stays visible
 
+# Dimming of the main asset bar behind an open mini asset bar. The alpha eases
+# toward its target with the same exponential ease as the scroll snap, so it
+# fades in/out instead of popping when the cursor crosses variant parents.
+MINI_BAR_DIM_ALPHA = 0.7  # final opacity of the black overlay
+MINI_BAR_DIM_RATE = 14.0  # exponential fade rate (1/s); ~95% after 0.2 s
+MINI_BAR_DIM_SETTLE = 0.01  # alpha; below this distance the fade lands
+
 # Wheel event types we treat as scroll input. Direction is mapped per-event:
 #   WHEELUPMOUSE / WHEELLEFTMOUSE   -> back    (negative step)
 #   WHEELDOWNMOUSE / WHEELRIGHTMOUSE -> forward (positive step)
@@ -249,6 +256,21 @@ def get_area_height(self):
 
 
 BL_UI_Widget.get_area_height = get_area_height  # type: ignore[method-assign]
+
+
+def ease_toward(current: float, target: float, rate: float, dt: float) -> float:
+    """Move ``current`` toward ``target`` with frame-rate independent easing.
+
+    Args:
+        current: Current value.
+        target: Value to approach.
+        rate: Exponential rate in 1/s; higher settles faster.
+        dt: Elapsed time in seconds since the previous step.
+
+    Returns:
+        The eased value.
+    """
+    return current + (target - current) * (1.0 - math.exp(-rate * dt))
 
 
 def modal_inside(self, context, event):
@@ -309,6 +331,9 @@ def modal_inside(self, context, event):
         if a is not None:
             bpy.ops.view3d.run_assetbar_fix_context(keep_running=True, do_search=False)
         return {"FINISHED"}
+
+    if event.type == "TIMER":
+        self.mini_bar_dim_tick(time.time())
 
     if self.handle_mini_asset_bar_event(event):
         return {"RUNNING_MODAL"}
@@ -3594,7 +3619,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
     def setup_widgets(self, context, event):
         """Set up all widgets for the asset bar and tooltip."""
-        self.close_mini_asset_bar()
+        self.close_mini_asset_bar(immediate=True)
         widgets_panel = []
         widgets_panel.extend(self.widgets_panel)
         widgets_panel.extend(self.buttons)
@@ -3770,7 +3795,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         # to pass the operator to validation icons
         global asset_bar_operator
         asset_bar_operator = None
-        self.close_mini_asset_bar()
+        self.close_mini_asset_bar(immediate=True)
         self.restore_resize_cursor()
         self._reset_resize_state()
 
@@ -3797,6 +3822,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
         bpy.context.window.cursor_set("HAND")
         search_index = widget.button_index + self.scroll_offset
+        if self.open_variants_on_hover(search_index):
+            return
         if search_index < self.search_results_count:
             self.show_tooltip()
         if self.active_index != search_index:
@@ -3810,7 +3837,43 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 ui_props.active_index = search_index
             self.show_asset_tooltip(widget, asset_data)
 
-    def show_asset_tooltip(self, widget, asset_data):
+    def open_variants_on_hover(self, search_index: int) -> bool:
+        """Open the vertical variant bar instead of the tooltip for a parent.
+
+        Args:
+            search_index: Index of the hovered asset in the search results.
+
+        Returns:
+            True when the hovered asset is a variant parent and its variants
+            were shown, False when the regular tooltip should be used.
+        """
+        sr = search.get_search_results()
+        if not sr or not 0 <= search_index < len(sr):
+            return False
+        asset_data = sr[search_index]
+        if asset_data.get("placeholder") or asset_data.get("structure") != (
+            "variant_parent"
+        ):
+            return False
+        if not addon_variants.public_variants(asset_data):
+            return False
+        self.active_index = search_index
+        bpy.context.window_manager.blenderkitUI.active_index = search_index
+        self.show_variant_picker(SimpleNamespace(asset_index=search_index))
+        return True
+
+    def show_asset_tooltip(
+        self, widget: Any, asset_data: dict, beside: Optional[tuple] = None
+    ) -> None:
+        """Fill and place the large asset tooltip for ``asset_data``.
+
+        Args:
+            widget: Hovered widget the tooltip belongs to.
+            asset_data: Asset shown in the tooltip.
+            beside: Optional ``(left, top, width, height)`` rectangle; the
+                tooltip is then placed to its side instead of above/below
+                ``widget`` (used for the vertical mini asset bar).
+        """
         if asset_data.get("placeholder"):
             self.draw_tooltip = False
             self.hide_tooltip()
@@ -4105,7 +4168,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             and space_below < space_above
         )
 
-        if place_above:
+        if beside is not None:
+            available_height = region_height
+        elif place_above:
             available_height = space_above
         else:
             available_height = space_below
@@ -4123,7 +4188,15 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         max_x = max(0, int(region_width - tooltip_width - properties_width))
         tooltip_x = min(max(0, int(widget.x_screen)), max_x)
 
-        if place_above:
+        if beside is not None:
+            left, _top, width, _height = beside[:4]
+            gap = 8
+            tooltip_x = int(left + width + gap)
+            if tooltip_x + tooltip_width > region_width - properties_width:
+                tooltip_x = int(left - tooltip_width - gap)
+            tooltip_x = min(max(0, tooltip_x), max_x)
+            tooltip_y = int(widget.y_screen)
+        elif place_above:
             tooltip_y = int(widget.y_screen - self.tooltip_height)
         else:
             tooltip_y = int(widget.y_screen + widget.height)
@@ -4213,19 +4286,55 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
     def hide_badge_tooltip(self, widget):
         self.badge_tooltip.hide_for(widget)
 
-    def close_mini_asset_bar(self):
+    def close_mini_asset_bar(self, immediate: bool = False) -> None:
+        """Close the mini asset bar and fade out the dimming behind it.
+
+        Args:
+            immediate: Remove the dimming at once instead of fading it out,
+                used when the asset bar is rebuilt or closed.
+        """
+        dim = getattr(self, "_mini_asset_bar_dim", None)
+        if immediate and dim is not None:
+            self.widgets = [widget for widget in self.widgets if widget is not dim]
+            self._mini_asset_bar_dim = None
+        elif dim is not None:
+            self._mini_dim_target = 0.0
         mini = getattr(self, "mini_asset_bar", None)
         if mini is None:
             return
         removed = {id(widget) for widget in mini.widgets}
-        dim = getattr(self, "_mini_asset_bar_dim", None)
-        if dim is not None:
-            removed.add(id(dim))
         self.widgets = [widget for widget in self.widgets if id(widget) not in removed]
         self.mini_asset_bar = None
-        self._mini_asset_bar_dim = None
         self.draw_tooltip = False
         self.hide_tooltip()
+        region_redraw()
+
+    def mini_bar_dim_tick(self, now: float) -> None:
+        """Advance the dimming fade of the main bar by one timer step.
+
+        Args:
+            now: Current time in seconds.
+        """
+        dim = getattr(self, "_mini_asset_bar_dim", None)
+        if dim is None:
+            return
+        target = getattr(self, "_mini_dim_target", 0.0)
+        alpha = dim.bg_color[3]
+        if alpha == target:
+            self._mini_dim_last_tick = 0.0
+            return
+        last = getattr(self, "_mini_dim_last_tick", 0.0) or now
+        self._mini_dim_last_tick = now
+        dt = min(now - last, SCROLL_DT_CAP)
+        if dt <= 0.0:
+            return
+        alpha = ease_toward(alpha, target, MINI_BAR_DIM_RATE, dt)
+        if abs(alpha - target) <= MINI_BAR_DIM_SETTLE:
+            alpha = target
+        dim.bg_color = (0.0, 0.0, 0.0, alpha)
+        if alpha == 0.0 and target == 0.0:
+            self.widgets = [widget for widget in self.widgets if widget is not dim]
+            self._mini_asset_bar_dim = None
         region_redraw()
 
     def raise_tooltip(self):
@@ -4241,13 +4350,32 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
     def hover_mini_asset(self, widget):
         self.show_tooltip()
-        self.show_asset_tooltip(widget, widget.asset_data)
+        mini = getattr(self, "mini_asset_bar", None)
+        beside = mini.rect if mini is not None and mini.vertical else None
+        self.show_asset_tooltip(widget, widget.asset_data, beside=beside)
 
     def exit_mini_asset(self, widget):
         self.draw_tooltip = False
         self.hide_tooltip()
 
-    def open_mini_asset_bar(self, assets, title, on_select, on_context=None):
+    def open_mini_asset_bar(
+        self,
+        assets: list,
+        title: str,
+        on_select: Callable,
+        on_context: Optional[Callable] = None,
+        anchor: Optional[tuple] = None,
+    ) -> None:
+        """Open a mini asset bar overlay above the main asset bar.
+
+        Args:
+            assets: Assets shown as tiles.
+            title: Header text.
+            on_select: Called with the asset data of a clicked tile.
+            on_context: Optional callback for a right-clicked tile.
+            anchor: Optional top-left of a main-bar tile; opens a vertical
+                list starting over that tile instead of a grid at the cursor.
+        """
         self.close_mini_asset_bar()
         if not assets:
             return
@@ -4269,16 +4397,24 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             on_hover=self.hover_mini_asset,
             on_hover_exit=self.exit_mini_asset,
             corner_radius=ROUNDING_RADIUS,
+            anchor=anchor,
         )
-        dim = BL_UI_Widget(
-            self.panel.x_screen,
-            self.panel.y_screen - self.other_button_size,
-            self.panel.width,
-            self.panel.height + self.other_button_size,
-        )
-        dim.bg_color = (0.0, 0.0, 0.0, 0.55)
-        dim.active = False
-        dim.init(context)
+        # Reuse a dim that is still fading out so moving between parents
+        # continues from its current darkness instead of flickering.
+        dim = getattr(self, "_mini_asset_bar_dim", None)
+        if dim is None:
+            dim = BL_UI_Widget(
+                self.panel.x_screen,
+                self.panel.y_screen - self.other_button_size,
+                self.panel.width,
+                self.panel.height + self.other_button_size,
+            )
+            dim.bg_color = (0.0, 0.0, 0.0, 0.0)
+            dim.active = False
+            dim.init(context)
+        self.widgets = [widget for widget in self.widgets if widget is not dim]
+        self._mini_dim_target = MINI_BAR_DIM_ALPHA
+        self._mini_dim_last_tick = 0.0
         self.mini_asset_bar = mini
         self._mini_asset_bar_dim = dim
         self.widgets.extend([dim, *mini.widgets])
@@ -4352,7 +4488,27 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 link_text="View selected variant online",
             )
 
-    def show_variant_picker(self, widget):
+    def asset_button_anchor(self, asset_index: int) -> Optional[tuple]:
+        """Return the top-left screen corner of the tile showing an asset.
+
+        Args:
+            asset_index: Index of the asset in the search results.
+
+        Returns:
+            ``(x, y)`` in top-down coordinates, or None when not visible.
+        """
+        button_index = asset_index - getattr(self, "scroll_offset", 0)
+        for button in getattr(self, "asset_buttons", []):
+            if button.button_index == button_index and button.visible:
+                return button.x_screen, button.y_screen
+        return None
+
+    def show_variant_picker(self, widget: Any) -> None:
+        """Show the variants of a parent asset in a vertical mini asset bar.
+
+        Args:
+            widget: Widget (or namespace) carrying ``asset_index`` of the parent.
+        """
         assets = search.get_search_results()
         if not assets or not 0 <= widget.asset_index < len(assets):
             return
@@ -4371,6 +4527,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             partial(
                 self.select_mini_variant, parent, widget.asset_index, show_details=True
             ),
+            anchor=self.asset_button_anchor(widget.asset_index),
         )
 
     def drag_drop_asset(self, widget):
@@ -5356,8 +5513,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 self._scroll_travel_dir = 0
                 self._scroll_wheel_mode = False
                 return
-            ease = 1.0 - math.exp(-SCROLL_SNAP_RATE * dt)
-            self.scroll_phase -= distance * ease
+            self.scroll_phase = ease_toward(
+                self.scroll_phase, target, SCROLL_SNAP_RATE, dt
+            )
 
         committed = self._smooth_scroll_commit_phase()
         self._smooth_scroll_clamp()

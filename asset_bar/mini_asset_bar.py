@@ -6,12 +6,17 @@ from ..bl_ui_widgets.bl_ui_label import BL_UI_DuoLabel, BL_UI_Label
 from ..bl_ui_widgets.bl_ui_widget import BL_UI_Widget
 
 
+def price_area_height(text_size, price_rows=1):
+    """Return the space reserved under a mini thumbnail for its price bubbles."""
+    return price_rows * text_size + 12 + (price_rows - 1) * 7
+
+
 def mini_bar_layout(
     count, tile_size, width, height, mouse_x, mouse_y, text_size=12, price_rows=1
 ):
     margin = 8
     header = max(28, text_size + 16)
-    row_height = tile_size + (1 + price_rows) * text_size + 20 + (price_rows - 1) * 7
+    row_height = tile_size + price_area_height(text_size, price_rows)
     columns = max(1, min(count, int((width - margin * 4) // tile_size)))
     rows = max(
         1,
@@ -27,6 +32,45 @@ def mini_bar_layout(
         margin, min(mouse_y - header - tile_size / 2, height - panel_height - margin)
     )
     return left, top, panel_width, panel_height, columns, rows
+
+
+def mini_bar_vertical_layout(
+    count: int,
+    tile_size: int,
+    width: int,
+    height: int,
+    anchor_x: float,
+    anchor_y: float,
+    text_size: int = 12,
+    price_rows: int = 1,
+) -> tuple:
+    """Lay out a single-column mini bar whose first tile covers the anchor tile.
+
+    The anchor is the top-left corner of the hovered parent tile in top-down
+    coordinates, so the cursor stays inside the panel when it opens.
+
+    Args:
+        count: Number of assets in the bar.
+        tile_size: Size of one tile in pixels.
+        width: Available width in pixels.
+        height: Available height in pixels.
+        anchor_x: Left edge of the parent tile.
+        anchor_y: Top edge of the parent tile (top-down).
+        text_size: Text size used for the header and prices.
+        price_rows: Number of price rows under each tile.
+
+    Returns:
+        Tuple ``(left, top, width, height, columns, rows)``.
+    """
+    margin = 8
+    header = max(28, text_size + 16)
+    row_height = tile_size + price_area_height(text_size, price_rows)
+    rows = max(1, min(count, int((height - header - margin * 4) // row_height)))
+    panel_width = tile_size + margin * 2
+    panel_height = rows * row_height + header + margin * 2
+    left = max(margin, min(anchor_x - margin, width - panel_width - margin))
+    top = max(margin, min(anchor_y - header, height - panel_height - margin))
+    return left, top, panel_width, panel_height, 1, rows
 
 
 def fit_label(text, width, size):
@@ -96,6 +140,7 @@ class MiniAssetBar:
         on_hover=None,
         on_hover_exit=None,
         corner_radius=20,
+        anchor=None,
     ):
         self.context = context
         self.assets = list(assets)
@@ -114,9 +159,7 @@ class MiniAssetBar:
                 > tile_size - 8
             ):
                 self.price_rows = 2
-        self.label_height = (
-            (1 + self.price_rows) * text_size + 20 + (self.price_rows - 1) * 7
-        )
+        self.label_height = price_area_height(text_size, self.price_rows)
         self.set_thumbnail = set_thumbnail
         self.on_hover = on_hover
         self.on_hover_exit = on_hover_exit
@@ -124,13 +167,18 @@ class MiniAssetBar:
         self.on_select = on_select
         self.on_context = on_context
         self.offset = 0
-        self.rect = mini_bar_layout(
+        # With an anchor (the hovered parent tile) the bar opens as a vertical
+        # list over that tile; otherwise it is a grid around the cursor.
+        self.vertical = anchor is not None
+        layout = mini_bar_vertical_layout if self.vertical else mini_bar_layout
+        x, y = anchor if self.vertical else (mouse_x, mouse_y)
+        self.rect = layout(
             len(assets),
             tile_size,
             context.region.width,
             context.area.height,
-            mouse_x,
-            mouse_y,
+            x,
+            y,
             text_size,
             self.price_rows,
         )
@@ -184,21 +232,12 @@ class MiniAssetBar:
             button.set_mouse_exit(self.exit_hover)
             if self.on_context:
                 button.set_mouse_down_right(self.show_context)
-            label = BL_UI_Label(
-                x + 4, y + self.tile_size + 2, self.tile_size - 8, self.text_size + 2
-            )
-            label.text_size = self.text_size
-            label.text = fit_label(
-                asset.get("displayName", asset.get("name", "")),
-                self.tile_size - 8,
-                self.text_size,
-            )
+            # The name lives in the header (updated on hover), so only the
+            # price is shown under each thumbnail.
             self.buttons.append(button)
-            self.widgets.extend((button, label))
+            self.widgets.append(button)
             self.widgets.extend(
-                self.price_widgets(
-                    asset, x + 4, y + self.tile_size + self.text_size + 9
-                )
+                self.price_widgets(asset, x + 4, y + self.tile_size + 4)
             )
         self.hovered_button = None
         for widget in self.widgets:
