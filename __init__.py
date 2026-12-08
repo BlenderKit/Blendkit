@@ -2283,7 +2283,7 @@ class BlenderKitAddonPreferences(AddonPreferences):
 
     global_dir: StringProperty(
         name="Global Directory",
-        description="Global storage for your assets, will use subdirectories for the contents. Client will place its files in subdirectory 'client'",
+        description="Global storage for your assets, will use subdirectories for the contents.",
         subtype="DIR_PATH",
         default=default_global_dict,
         update=utils.save_prefs,
