@@ -2044,21 +2044,43 @@ def check_globaldir_permissions():
 
 
 def check_dir_permissions(
-    dir_path: Union[str, os.PathLike[str]], dir_label: str = "Directory"
+    dir_path: Union[str, os.PathLike[str]],
+    dir_label: str = "Directory",
+    purpose: str = "Blendkit needs to save downloaded assets into this folder.",
+    user_configurable: bool = True,
 ) -> tuple[bool, str]:
-    """Check if a directory path is valid, writable and usable for storing assets.
+    """Check if a directory path is valid, writable and usable.
 
     Args:
         dir_path: Directory to create if necessary and test for write access.
         dir_label: Human-readable directory label used in error messages.
+        purpose: Sentence explaining what the directory is used for, shown when
+            the write test fails.
+        user_configurable: True if the user can change the path in Blendkit
+            preferences (e.g. global_dir); the messages then suggest picking
+            another folder. False for fixed locations (e.g. the Client
+            directory); the messages then ask to fix the file or access rights.
 
     Returns:
         tuple: (ok: bool, message: str)
     """
+    if user_configurable:
+        file_hint = "Please remove the file or change the path in Blendkit preferences."
+        create_hint = (
+            "Please choose a different folder or run Blender as administrator."
+        )
+        write_hint = "Please choose a folder where you have write access, or fix the permissions."
+        error_hint = "Please check the path in Blendkit preferences."
+    else:
+        file_hint = "Please remove or move the file away."
+        create_hint = "Please fix the access rights."
+        write_hint = "Please fix the write permissions."
+        error_hint = "Please check the access rights."
+
     if os.path.isfile(dir_path):
         return False, (
             f"{dir_label} path points to a file, not a folder.\n"
-            f"Please remove the file or change the path in Blendkit preferences.\n"
+            f"{file_hint}\n"
             f"Path: {dir_path}"
         )
 
@@ -2068,15 +2090,11 @@ def check_dir_permissions(
             os.makedirs(dir_path, exist_ok=True)
         except PermissionError:
             return False, (
-                f"No permission to create {dir_label}.\n"
-                f"Please choose a different folder or run Blender as administrator.\n"
-                f"Path: {dir_path}"
+                f"No permission to create {dir_label}.\n{create_hint}\nPath: {dir_path}"
             )
         except OSError as e:
             return False, (
-                f"Cannot create {dir_label}: {e}\n"
-                f"Please check the path in Blendkit preferences.\n"
-                f"Path: {dir_path}"
+                f"Cannot create {dir_label}: {e}\n{error_hint}\nPath: {dir_path}"
             )
 
     # os.access() can be unreliable on Windows (NTFS ACLs), so we do a real write test
@@ -2090,15 +2108,13 @@ def check_dir_permissions(
     except PermissionError:
         return False, (
             f"No write permission to {dir_label}.\n"
-            f"Blendkit needs to save downloaded assets into this folder.\n"
-            f"Please choose a folder where you have write access, or fix the permissions.\n"
+            f"{purpose}\n"
+            f"{write_hint}\n"
             f"Path: {dir_path}"
         )
     except OSError as e:
         return False, (
-            f"Cannot write to {dir_label}: {e}\n"
-            f"Please check the path in Blendkit preferences.\n"
-            f"Path: {dir_path}"
+            f"Cannot write to {dir_label}: {e}\n{error_hint}\nPath: {dir_path}"
         )
 
     return True, ""

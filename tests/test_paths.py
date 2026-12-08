@@ -66,7 +66,6 @@ class TestDefaultGlobalDict(unittest.TestCase):
 
     def test_xdg_home_takes_precedence(self):
         tmp_data_home = tempfile.TemporaryDirectory()
-        os.environ["XDG_DATA_HOME"] = tmp_data_home.name
         self.addCleanup(tmp_data_home.cleanup)
         env_patcher = mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp_data_home.name})
         env_patcher.start()
@@ -497,8 +496,6 @@ class TestStableSystemID(unittest.TestCase):
 
         # data_home is normally ~/.local/share or HOME/AppData/Local
         self.tmp_data_home = tempfile.TemporaryDirectory()
-        os.environ["XDG_DATA_HOME"] = self.tmp_data_home.name
-        os.environ["LOCALAPPDATA"] = self.tmp_data_home.name
         self.addCleanup(self.tmp_data_home.cleanup)
         env_patcher = mock.patch.dict(
             os.environ,
@@ -595,6 +592,26 @@ class TestStableSystemID(unittest.TestCase):
         self._write_id(filepath, "000000000000321")
         self.assertEqual(paths.get_stable_system_id(), "000000000000321")
 
+    def test_reads_configured_root_before_default_directory(self):
+        self._write_id(
+            os.path.join(paths.default_global_dict(), "client", "system_id"),
+            "000000000000321",
+        )
+        self._write_id(
+            os.path.join(self.tmp_global_dir.name, "system_id"), "000000000000456"
+        )
+        self.assertEqual(paths.get_stable_system_id(), "000000000000456")
+
+    def test_reads_default_client_directory_before_default_root(self):
+        self._write_id(
+            os.path.join(paths.default_global_dict(), "system_id"), "000000000000321"
+        )
+        self._write_id(
+            os.path.join(paths.default_global_dict(), "client", "system_id"),
+            "000000000000789",
+        )
+        self.assertEqual(paths.get_stable_system_id(), "000000000000789")
+
     def test_configured_directory_id_takes_precedence_over_legacy(self):
         os.makedirs(paths.default_global_dict())
         with open(os.path.join(paths.default_global_dict(), "system_id"), "w") as file:
@@ -605,4 +622,3 @@ class TestStableSystemID(unittest.TestCase):
             file.write("000000000000456")
         self._write("000000000000123")
         self.assertEqual(paths.get_stable_system_id(), "000000000000123")
-

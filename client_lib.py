@@ -32,7 +32,6 @@ from http.client import responses as http_responses
 from os import path
 from pathlib import Path
 from typing import Optional, Union
-import uuid
 
 import bpy
 import requests
@@ -49,10 +48,10 @@ TIMEOUT = (0.1, 1)
 # respawned - see handle_failed_reports / is_client_process_alive.
 POLL_TIMEOUT = (0.05, 0.5)
 
-# When the blendkit_client directory (default XDG_DATA_HOME/blendkit_client or LOCALAPPDATA/blendkit_data)
+# When the blendkit_client directory (default XDG_DATA_HOME/blendkit_client or LOCALAPPDATA/blendkit_client)
 # is not writable - which happens for sandboxed Blender installs (Microsoft Store, some Linux packages,
 # locked-down corporate environments) - then we cannot copy the Blendkit-Client
-# binary into blendkit_client/client/bin/vX.Y.Z. In that case we fall back to
+# binary into blendkit_client/bin/vX.Y.Z. In that case we fall back to
 # running the binary in-place directly from the add-on directory.
 # This module-level flag is set once per Blender session and is sticky so all
 # subsequent calls (binary path, log path) consistently use the fallback.
@@ -1037,7 +1036,12 @@ def check_clientdir_permissions() -> tuple[bool, str]:
         tuple: (ok: bool, message: str) - True if permissions are OK, False otherwise.
     """
     client_dir = get_client_directory()
-    ok, message = check_client_dir_permissions(client_dir, "Blendkit_client directory")
+    ok, message = utils.check_dir_permissions(
+        client_dir,
+        "Blendkit_client directory",
+        purpose="Blendkit needs to save Client logs and binaries into this folder.",
+        user_configurable=False,
+    )
     if ok:
         bk_logger.info("Blendkit_client directory permissions are OK: %s", client_dir)
     else:
@@ -1201,61 +1205,3 @@ def get_addon_dir():
     """Get the path to the add-on directory."""
     addon_dir = path.dirname(__file__)
     return addon_dir
-
-
-def check_client_dir_permissions(dir_path: Union[str, os.PathLike[str]]) -> tuple[bool, str]:
-    """Check if a client_directory path is valid, writable and usable for storing files.
-
-    Args:
-        dir_path: Directory to create if necessary and test for write access.
-
-    Returns:
-        tuple: (ok: bool, message: str)
-    """
-    if os.path.isfile(dir_path):
-        return False, (
-            f"Path dedicated for storing Blendkit_client data is a file."
-            f"Please move it away."
-            f"Path: {dir_path}"
-        )
-
-    if not os.path.isdir(dir_path):
-        bk_logger.info("Blendkit_client directory does not exist. Creating it at %s", dir_path)
-        try:
-            os.makedirs(dir_path, exist_ok=True)
-        except PermissionError:
-            return False, (
-                f"No permission to create Blendkit_data directory.\n"
-                f"Please fix the access rights.\n"
-                f"Path: {dir_path}"
-            )
-        except OSError as e:
-            return False, (
-                f"Cannot create Blendkit_client directory: {e}\n"
-                f"Please check the access rights.\n"
-                f"Path: {dir_path}"
-            )
-
-    # os.access() can be unreliable on Windows (NTFS ACLs), so we do a real write test
-    test_file = os.path.join(
-        dir_path, f".blenderkit_permission_test_{uuid.uuid4().hex[:8]}"
-    )
-    try:
-        with open(test_file, "w") as f:
-            f.write("permission test")
-        os.remove(test_file)
-    except PermissionError:
-        return False, (
-            f"No write permission to Blendkit_client directory.\n"
-            f"Blendkit needs to save Client logs and binaries into this folder.\n"
-            f"Pleae fix the write permissions.\n"
-            f"Path: {dir_path}"
-        )
-    except OSError as e:
-        return False, (
-            f"Cannot write to Blendkit_client directory: {e}\n"
-            f"Please check the access rights.\n"
-            f"Path: {dir_path}"
-        )
-
-    return True, ""
