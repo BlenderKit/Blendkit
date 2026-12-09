@@ -36,7 +36,7 @@ else:
     sys.path.append(os.path.dirname(os.path.dirname(__file__)))
     __package__ = os.path.basename(os.path.dirname(__file__))
 
-from . import client_lib, global_vars
+from . import client_lib, global_vars, utils
 
 
 class Test01Registration(unittest.TestCase):
@@ -116,6 +116,21 @@ class Test01Registration(unittest.TestCase):
                 "thumbnail_background": ts.thumbnail_background,
                 "adaptive_subdivision": ts.adaptive_subdivision,
                 "thumbnail_use_gpu": ts.thumbnail_use_gpu,
+                # Saved render queues of the thumbnail generator dialogs.
+                **{
+                    attr: [
+                        {
+                            name: (
+                                list(getattr(entry, name))
+                                if name == "thumbnail_material_color"
+                                else getattr(entry, name)
+                            )
+                            for name in fields
+                        }
+                        for entry in getattr(ts, attr)
+                    ]
+                    for attr, fields in utils.THUMBNAIL_QUEUES.items()
+                },
             },
         }
         self.maxDiff = None

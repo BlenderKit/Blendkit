@@ -354,17 +354,16 @@ def client_communication_timer():
 def timer_image_cleanup():
     from . import ui_panels
 
-    protected = ui_panels._protected_images
+    ui_panels.prune_protected_images()
     imgs = bpy.data.images[:]
     for i in imgs:
         if (
             (i.name[:11] == ".thumbnail_" or i.filepath.find("bkit_g") > -1)
             and not i.has_data
             and i.users == 0
-            and i.name not in protected
+            and not ui_panels.is_image_protected(i.name)
         ):
             bpy.data.images.remove(i)
-    protected.clear()
     return 60
 
 
@@ -578,7 +577,7 @@ def check_timers_timer():
     return 5.0
 
 
-def on_startup_timer():
+def on_startup_timer() -> None:
     """Run once on the startup of add-on (Blender start with enabled add-on, add-on enabled)."""
     persistent_preferences.load_preferences_from_JSON()
     addon_updater_ops.check_for_update_background()
@@ -591,6 +590,7 @@ def on_startup_timer():
                 __package__
             ].preferences.global_dir
             utils._show_permission_popup(global_dir, message)
+    client_lib.check_clientdir_permissions()
 
     return None
 

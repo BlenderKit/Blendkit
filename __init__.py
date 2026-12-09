@@ -95,6 +95,7 @@ if "bpy" in locals():
     resolutions = reload(resolutions)
     search = reload(search)
     tasks_queue = reload(tasks_queue)
+    thumbnail_queue = reload(thumbnail_queue)
     ui = reload(ui)
     ui_bgl = reload(ui_bgl)
     ui_panels = reload(ui_panels)
@@ -163,6 +164,7 @@ else:
     from . import resolutions
     from . import search
     from . import tasks_queue
+    from . import thumbnail_queue
     from . import ui
     from . import ui_bgl
     from . import ui_panels
@@ -189,6 +191,7 @@ from bl_operators import userpref
 from bpy.app.handlers import persistent
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     FloatVectorProperty,
@@ -446,6 +449,12 @@ class BlenderKitThumbnailSettings(PropertyGroup):
     # render settings
     thumbnail_use_gpu: autothumb.thumbnail_use_gpu_prop(
         update=autothumb.save_thumbnail_settings
+    )
+
+    # Settings waiting to be rendered by the thumbnail generator dialog.
+    render_queue: CollectionProperty(type=thumbnail_queue.BlenderKitThumbnailQueueEntry)
+    material_render_queue: CollectionProperty(
+        type=thumbnail_queue.BlenderKitMaterialQueueEntry
     )
 
 
@@ -1280,6 +1289,16 @@ class BlenderKitMaterialUploadProps(PropertyGroup, BlenderKitCommonUploadProps):
         update=autothumb.update_upload_material_preview,
     )
 
+    # Rendered thumbnails the author can choose from (see thumbnail_queue.py).
+    thumbnail_candidates: CollectionProperty(
+        type=thumbnail_queue.BlenderKitThumbnailCandidate
+    )
+    show_thumbnail_candidates: BoolProperty(
+        name="Show Rendered Thumbnails",
+        description="Show the thumbnails rendered for this asset",
+        default=True,
+    )
+
 
 class BlenderKitTextureUploadProps(PropertyGroup, BlenderKitCommonUploadProps):
     style: EnumProperty(
@@ -1697,6 +1716,16 @@ class BlenderKitModelUploadProps(PropertyGroup, BlenderKitCommonUploadProps):
         name="Wire Thumbnail Generating State",
         description="bg process reports for wireframe thumbnail generation",
         default="Please add wireframe thumbnail (jpg or png, at least 1024x1024)",
+    )
+
+    # Rendered thumbnails the author can choose from (see thumbnail_queue.py).
+    thumbnail_candidates: CollectionProperty(
+        type=thumbnail_queue.BlenderKitThumbnailCandidate
+    )
+    show_thumbnail_candidates: BoolProperty(
+        name="Show Rendered Thumbnails",
+        description="Show the thumbnails rendered for this asset",
+        default=True,
     )
 
 
@@ -2283,7 +2312,7 @@ class BlenderKitAddonPreferences(AddonPreferences):
 
     global_dir: StringProperty(
         name="Global Directory",
-        description="Global storage for your assets, will use subdirectories for the contents. Client will place its files in subdirectory 'client'",
+        description="Global storage for your assets, will use subdirectories for the contents.",
         subtype="DIR_PATH",
         default=default_global_dict,
         update=utils.save_prefs,
@@ -2959,6 +2988,8 @@ def register():
     reload(global_vars)
     global_vars.VERSION = VERSION
     # Must be registered before the preferences class, which references it via PointerProperty.
+    bpy.utils.register_class(thumbnail_queue.BlenderKitThumbnailQueueEntry)
+    bpy.utils.register_class(thumbnail_queue.BlenderKitMaterialQueueEntry)
     bpy.utils.register_class(BlenderKitThumbnailSettings)
     bpy.utils.register_class(BlenderKitAddonPreferences)
 
@@ -2966,6 +2997,8 @@ def register():
     download.cancel_running_downloads("addon register")
 
     addon_updater_ops.register({"version": VERSION})
+    # Must be registered before the upload props, which hold a collection of it.
+    bpy.utils.register_class(thumbnail_queue.BlenderKitThumbnailCandidate)
     for cls in classes:
         bpy.utils.register_class(cls)
 
@@ -3047,6 +3080,7 @@ def register():
     upload.register_upload()
     ratings.register_ratings()
     autothumb.register_thumbnailer()
+    thumbnail_queue.register()
     ui.register_ui()
     icons.register_icons()
     ui_panels.register_ui_panels()
@@ -3098,6 +3132,7 @@ def unregister():
     download.unregister_download()
     upload.unregister_upload()
     ratings.unregister_ratings()
+    thumbnail_queue.unregister()
     autothumb.unregister_thumbnailer()
     bg_blender.unregister()
     overrides.unregister_overrides()
@@ -3137,11 +3172,14 @@ def unregister():
 
     for cls in classes:
         bpy.utils.unregister_class(cls)
+    bpy.utils.unregister_class(thumbnail_queue.BlenderKitThumbnailCandidate)
 
     addon_updater_ops.unregister()
 
     bpy.utils.unregister_class(BlenderKitAddonPreferences)
     bpy.utils.unregister_class(BlenderKitThumbnailSettings)
+    bpy.utils.unregister_class(thumbnail_queue.BlenderKitMaterialQueueEntry)
+    bpy.utils.unregister_class(thumbnail_queue.BlenderKitThumbnailQueueEntry)
 
     bpy.app.handlers.load_post.remove(scene_load)
 
