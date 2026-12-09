@@ -73,9 +73,40 @@ ACCEPTABLE_ENGINES = ("CYCLES", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
 
 bk_logger = logging.getLogger(__name__)
 
-# Images currently being drawn by AssetPopupCard (protected from timer_image_cleanup).
-# Populated during draw(), cleared each timer_image_cleanup() cycle.
-_protected_images: set[str] = set()
+# Images recently drawn by AssetPopupCard (protected from timer_image_cleanup).
+# Maps image name -> time.time() of its last draw. A popup that sits open without
+# being redrawn keeps its images protected for PROTECTED_IMAGE_TTL seconds.
+_protected_images: dict[str, float] = {}
+PROTECTED_IMAGE_TTL = 600.0
+
+
+def protect_image(img: bpy.types.Image) -> None:
+    """Mark an image as in use by a popup so timer_image_cleanup() leaves it alone."""
+    _protected_images[img.name] = time.time()
+
+
+def is_image_protected(name: str) -> bool:
+    drawn_at = _protected_images.get(name)
+    return drawn_at is not None and time.time() - drawn_at < PROTECTED_IMAGE_TTL
+
+
+def prune_protected_images() -> None:
+    now = time.time()
+    for name, drawn_at in list(_protected_images.items()):
+        if now - drawn_at >= PROTECTED_IMAGE_TTL:
+            del _protected_images[name]
+
+
+def image_alive(img: Any) -> bool:
+    """True if img is a bpy Image that has not been removed from bpy.data."""
+    if img is None:
+        return False
+    try:
+        img.name
+    except ReferenceError:
+        return False
+    return True
+
 
 # Maximum length for manufacturer labels before truncation (e.g. "Ford motor company")
 MAX_MANUFACTURER_LABEL_LEN = 17
@@ -3882,11 +3913,16 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         author_box = row.box()
         author_box.scale_y = 0.6  # get text lines closer to each other
         author_box.label(text="Author")  # just one extra line to give spacing
-        if hasattr(self, "gimg"):
-            _protected_images.add(self.gimg.name)
+        gimg = getattr(self, "gimg", None)
+        if gimg is not None and not image_alive(gimg):
+            # removed by timer_image_cleanup while the popup sat idle
+            self._schedule_image_reload()
+            gimg = None
+        if gimg is not None:
+            protect_image(gimg)
             author_left = author_box.split(factor=image_split)
-            author_left.template_icon(icon_value=self.gimg.preview.icon_id, scale=7)
-            self.gimg.gl_touch()
+            author_left.template_icon(icon_value=gimg.preview.icon_id, scale=7)
+            gimg.gl_touch()
 
             text_area = author_left.split()
             text_width = int(text_width * (1 - image_split))
@@ -3962,6 +3998,54 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
             op.url = url  # type: ignore[attr-defined]
             op.tooltip = f"Go to {social_network.name} profile"  # type: ignore[attr-defined]
 
+    def _schedule_image_reload(self):
+        """Reload images removed from bpy.data while the popup was open.
+
+        draw() may not write to ID data, so the reload runs from a timer.
+        """
+        if getattr(self, "_image_reload_pending", False):
+            return
+        self._image_reload_pending = True
+
+        def reload():
+            try:
+                self._reload_images()
+                self._image_reload_pending = False
+            except ReferenceError:
+                pass  # popup closed meanwhile
+            except Exception:
+                bk_logger.exception("Failed to reload asset popup images")
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    area.tag_redraw()
+            return None
+
+        bpy.app.timers.register(reload, first_interval=0.01)
+
+    def _reload_images(self):
+        asset_data = self.asset_data
+        if not image_alive(getattr(self, "img", None)):
+            self.img = ui.get_large_thumbnail_image(asset_data)
+            utils.img_to_preview(self.img, copy_original=True)
+        for attr, getter in (
+            ("full_photo_thumbnail", ui.get_full_photo_thumbnail),
+            ("full_wire_thumbnail", ui.get_full_wire_thumbnail),
+        ):
+            img = getattr(self, attr, None)
+            if img is not None and not image_alive(img):
+                img = getter(asset_data)
+                setattr(self, attr, img)
+                if img:
+                    utils.img_to_preview(img, copy_original=True)
+        if hasattr(self, "gimg") and not image_alive(self.gimg):
+            author = global_vars.BKIT_AUTHORS.get(int(asset_data["author"]["id"]))
+            if author and author.gravatarImg and author.gravatarHash:
+                self.gimg = utils.get_hidden_image(
+                    author.gravatarImg, author.gravatarHash
+                )
+            else:
+                del self.gimg
+
     def _get_active_thumbnail(self):
         mode = getattr(self, "thumbnail_mode", "main")
         if mode == "photo" and getattr(self, "full_photo_thumbnail", None):
@@ -3982,12 +4066,17 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         box_thumbnail = layout.box()
 
         thumb_image = self._get_active_thumbnail()
-        _protected_images.add(thumb_image.name)
         box_thumbnail.scale_y = 0.4
-        box_thumbnail.template_icon(
-            icon_value=thumb_image.preview.icon_id, scale=width * 0.12
-        )
-        thumb_image.gl_touch()
+        if image_alive(thumb_image):
+            protect_image(thumb_image)
+            box_thumbnail.template_icon(
+                icon_value=thumb_image.preview.icon_id, scale=width * 0.12
+            )
+            thumb_image.gl_touch()
+        else:
+            # removed by timer_image_cleanup while the popup sat idle
+            self._schedule_image_reload()
+            box_thumbnail.label(text="Loading thumbnail...")
 
         if self._has_additional_thumbnails():
             selector_col = box_thumbnail.column()
