@@ -122,18 +122,74 @@ THUMBNAIL_SETTINGS_FIELDS = (
 )
 
 
-def thumbnail_settings_to_dict(settings) -> dict:
-    """Serialize the global thumbnail settings group into a JSON-friendly dict."""
+# Fields of one thumbnail render queue entry (BlenderKitThumbnailQueueEntry).
+THUMBNAIL_QUEUE_ENTRY_FIELDS = (
+    "thumbnail_type",
+    "thumbnail_angle",
+    "thumbnail_snap_to",
+    "thumbnail_background_lightness",
+    "thumbnail_samples",
+    "thumbnail_resolution",
+    "thumbnail_denoising",
+    "thumbnail_material_color",
+    "thumbnail_render_engine",
+)
+
+
+# Fields of one material render queue entry (BlenderKitMaterialQueueEntry).
+MATERIAL_QUEUE_ENTRY_FIELDS = (
+    "thumbnail_generator_type",
+    "thumbnail_scale",
+    "thumbnail_background",
+    "thumbnail_background_lightness",
+    "thumbnail_samples",
+    "thumbnail_resolution",
+    "thumbnail_denoising",
+    "adaptive_subdivision",
+    "thumbnail_render_engine",
+)
+
+# Render queues of BlenderKitThumbnailSettings and the fields of their entries.
+THUMBNAIL_QUEUES = {
+    "render_queue": THUMBNAIL_QUEUE_ENTRY_FIELDS,
+    "material_render_queue": MATERIAL_QUEUE_ENTRY_FIELDS,
+}
+
+
+def _fields_to_dict(group, fields) -> dict:
     out = {}
-    if settings is None:
-        return out
-    for name in THUMBNAIL_SETTINGS_FIELDS:
-        if not hasattr(settings, name):
+    for name in fields:
+        if not hasattr(group, name):
             continue
-        value = getattr(settings, name)
+        value = getattr(group, name)
         if name == "thumbnail_material_color":
             value = list(value)
         out[name] = value
+    return out
+
+
+def _apply_fields(group, fields, data: dict) -> None:
+    for name in fields:
+        if name not in data or not hasattr(group, name):
+            continue
+        try:
+            value = data[name]
+            if name == "thumbnail_material_color":
+                value = tuple(value)
+            setattr(group, name, value)
+        except Exception as e:
+            bk_logger.warning("Failed to load thumbnail setting %s: %s", name, e)
+
+
+def thumbnail_settings_to_dict(settings) -> dict:
+    """Serialize the global thumbnail settings group into a JSON-friendly dict."""
+    if settings is None:
+        return {}
+    out = _fields_to_dict(settings, THUMBNAIL_SETTINGS_FIELDS)
+    for attr, fields in THUMBNAIL_QUEUES.items():
+        queue = getattr(settings, attr, None)
+        if queue is not None:
+            out[attr] = [_fields_to_dict(entry, fields) for entry in queue]
     return out
 
 
@@ -146,16 +202,19 @@ def apply_thumbnail_settings_from_dict(settings, data: dict) -> None:
     """
     if settings is None or not isinstance(data, dict):
         return
-    for name in THUMBNAIL_SETTINGS_FIELDS:
-        if name not in data or not hasattr(settings, name):
+    # Read the saved queues first: setting a field below saves the preferences,
+    # which would otherwise overwrite the saved queues with empty ones.
+    saved_queues = {attr: data.get(attr) for attr in THUMBNAIL_QUEUES}
+    _apply_fields(settings, THUMBNAIL_SETTINGS_FIELDS, data)
+    for attr, fields in THUMBNAIL_QUEUES.items():
+        queue = getattr(settings, attr, None)
+        saved = saved_queues[attr]
+        if queue is None or not isinstance(saved, list):
             continue
-        try:
-            value = data[name]
-            if name == "thumbnail_material_color":
-                value = tuple(value)
-            setattr(settings, name, value)
-        except Exception as e:
-            bk_logger.warning("Failed to load thumbnail setting %s: %s", name, e)
+        queue.clear()
+        for item in saved:
+            if isinstance(item, dict):
+                _apply_fields(queue.add(), fields, item)
 
 
 from . import (
