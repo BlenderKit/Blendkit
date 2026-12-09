@@ -229,7 +229,7 @@ class Test03ClientUtilFunctions(unittest.TestCase):
 
     def test_client_directory_path(self):
         dir_path = client_lib.get_client_directory()
-        self.assertTrue(os.path.exists(dir_path))
+        self.assertEqual(os.path.basename(dir_path), "blendkit_client")
 
 
 @unittest.skipIf(os.getenv("TESTS_TYPE") == "FAST", "slow")

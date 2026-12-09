@@ -122,18 +122,74 @@ THUMBNAIL_SETTINGS_FIELDS = (
 )
 
 
-def thumbnail_settings_to_dict(settings) -> dict:
-    """Serialize the global thumbnail settings group into a JSON-friendly dict."""
+# Fields of one thumbnail render queue entry (BlenderKitThumbnailQueueEntry).
+THUMBNAIL_QUEUE_ENTRY_FIELDS = (
+    "thumbnail_type",
+    "thumbnail_angle",
+    "thumbnail_snap_to",
+    "thumbnail_background_lightness",
+    "thumbnail_samples",
+    "thumbnail_resolution",
+    "thumbnail_denoising",
+    "thumbnail_material_color",
+    "thumbnail_render_engine",
+)
+
+
+# Fields of one material render queue entry (BlenderKitMaterialQueueEntry).
+MATERIAL_QUEUE_ENTRY_FIELDS = (
+    "thumbnail_generator_type",
+    "thumbnail_scale",
+    "thumbnail_background",
+    "thumbnail_background_lightness",
+    "thumbnail_samples",
+    "thumbnail_resolution",
+    "thumbnail_denoising",
+    "adaptive_subdivision",
+    "thumbnail_render_engine",
+)
+
+# Render queues of BlenderKitThumbnailSettings and the fields of their entries.
+THUMBNAIL_QUEUES = {
+    "render_queue": THUMBNAIL_QUEUE_ENTRY_FIELDS,
+    "material_render_queue": MATERIAL_QUEUE_ENTRY_FIELDS,
+}
+
+
+def _fields_to_dict(group, fields) -> dict:
     out = {}
-    if settings is None:
-        return out
-    for name in THUMBNAIL_SETTINGS_FIELDS:
-        if not hasattr(settings, name):
+    for name in fields:
+        if not hasattr(group, name):
             continue
-        value = getattr(settings, name)
+        value = getattr(group, name)
         if name == "thumbnail_material_color":
             value = list(value)
         out[name] = value
+    return out
+
+
+def _apply_fields(group, fields, data: dict) -> None:
+    for name in fields:
+        if name not in data or not hasattr(group, name):
+            continue
+        try:
+            value = data[name]
+            if name == "thumbnail_material_color":
+                value = tuple(value)
+            setattr(group, name, value)
+        except Exception as e:
+            bk_logger.warning("Failed to load thumbnail setting %s: %s", name, e)
+
+
+def thumbnail_settings_to_dict(settings) -> dict:
+    """Serialize the global thumbnail settings group into a JSON-friendly dict."""
+    if settings is None:
+        return {}
+    out = _fields_to_dict(settings, THUMBNAIL_SETTINGS_FIELDS)
+    for attr, fields in THUMBNAIL_QUEUES.items():
+        queue = getattr(settings, attr, None)
+        if queue is not None:
+            out[attr] = [_fields_to_dict(entry, fields) for entry in queue]
     return out
 
 
@@ -146,16 +202,19 @@ def apply_thumbnail_settings_from_dict(settings, data: dict) -> None:
     """
     if settings is None or not isinstance(data, dict):
         return
-    for name in THUMBNAIL_SETTINGS_FIELDS:
-        if name not in data or not hasattr(settings, name):
+    # Read the saved queues first: setting a field below saves the preferences,
+    # which would otherwise overwrite the saved queues with empty ones.
+    saved_queues = {attr: data.get(attr) for attr in THUMBNAIL_QUEUES}
+    _apply_fields(settings, THUMBNAIL_SETTINGS_FIELDS, data)
+    for attr, fields in THUMBNAIL_QUEUES.items():
+        queue = getattr(settings, attr, None)
+        saved = saved_queues[attr]
+        if queue is None or not isinstance(saved, list):
             continue
-        try:
-            value = data[name]
-            if name == "thumbnail_material_color":
-                value = tuple(value)
-            setattr(settings, name, value)
-        except Exception as e:
-            bk_logger.warning("Failed to load thumbnail setting %s: %s", name, e)
+        queue.clear()
+        for item in saved:
+            if isinstance(item, dict):
+                _apply_fields(queue.add(), fields, item)
 
 
 from . import (
@@ -2035,7 +2094,7 @@ def check_globaldir_permissions():
     """
     global_dir = bpy.context.preferences.addons[__package__].preferences.global_dir
     global_dir = os.path.normpath(bpy.path.abspath(global_dir))
-    ok, message = _check_dir_permissions(global_dir, "Global directory")
+    ok, message = check_dir_permissions(global_dir, "Global directory")
     if ok:
         bk_logger.info("Global dir permissions are OK: %s", global_dir)
     else:
@@ -2043,22 +2102,44 @@ def check_globaldir_permissions():
     return ok, message
 
 
-def _check_dir_permissions(
-    dir_path: Union[str, os.PathLike[str]], dir_label: str = "Directory"
+def check_dir_permissions(
+    dir_path: Union[str, os.PathLike[str]],
+    dir_label: str = "Directory",
+    purpose: str = "Blendkit needs to save downloaded assets into this folder.",
+    user_configurable: bool = True,
 ) -> tuple[bool, str]:
-    """Check if a directory path is valid, writable and usable for storing assets.
+    """Check if a directory path is valid, writable and usable.
 
     Args:
         dir_path: Directory to create if necessary and test for write access.
         dir_label: Human-readable directory label used in error messages.
+        purpose: Sentence explaining what the directory is used for, shown when
+            the write test fails.
+        user_configurable: True if the user can change the path in Blendkit
+            preferences (e.g. global_dir); the messages then suggest picking
+            another folder. False for fixed locations (e.g. the Client
+            directory); the messages then ask to fix the file or access rights.
 
     Returns:
         tuple: (ok: bool, message: str)
     """
+    if user_configurable:
+        file_hint = "Please remove the file or change the path in Blendkit preferences."
+        create_hint = (
+            "Please choose a different folder or run Blender as administrator."
+        )
+        write_hint = "Please choose a folder where you have write access, or fix the permissions."
+        error_hint = "Please check the path in Blendkit preferences."
+    else:
+        file_hint = "Please remove or move the file away."
+        create_hint = "Please fix the access rights."
+        write_hint = "Please fix the write permissions."
+        error_hint = "Please check the access rights."
+
     if os.path.isfile(dir_path):
         return False, (
             f"{dir_label} path points to a file, not a folder.\n"
-            f"Please remove the file or change the path in Blendkit preferences.\n"
+            f"{file_hint}\n"
             f"Path: {dir_path}"
         )
 
@@ -2068,15 +2149,11 @@ def _check_dir_permissions(
             os.makedirs(dir_path, exist_ok=True)
         except PermissionError:
             return False, (
-                f"No permission to create {dir_label}.\n"
-                f"Please choose a different folder or run Blender as administrator.\n"
-                f"Path: {dir_path}"
+                f"No permission to create {dir_label}.\n{create_hint}\nPath: {dir_path}"
             )
         except OSError as e:
             return False, (
-                f"Cannot create {dir_label}: {e}\n"
-                f"Please check the path in Blendkit preferences.\n"
-                f"Path: {dir_path}"
+                f"Cannot create {dir_label}: {e}\n{error_hint}\nPath: {dir_path}"
             )
 
     # os.access() can be unreliable on Windows (NTFS ACLs), so we do a real write test
@@ -2090,15 +2167,13 @@ def _check_dir_permissions(
     except PermissionError:
         return False, (
             f"No write permission to {dir_label}.\n"
-            f"Blendkit needs to save downloaded assets into this folder.\n"
-            f"Please choose a folder where you have write access, or fix the permissions.\n"
+            f"{purpose}\n"
+            f"{write_hint}\n"
             f"Path: {dir_path}"
         )
     except OSError as e:
         return False, (
-            f"Cannot write to {dir_label}: {e}\n"
-            f"Please check the path in Blendkit preferences.\n"
-            f"Path: {dir_path}"
+            f"Cannot write to {dir_label}: {e}\n{error_hint}\nPath: {dir_path}"
         )
 
     return True, ""
@@ -2117,7 +2192,7 @@ def try_recover_global_dir():
     if current_dir == default_dir_norm:
         return False  # already at default and it's still broken
 
-    ok, message = _check_dir_permissions(default_dir, "Default directory")
+    ok, message = check_dir_permissions(default_dir, "Default directory")
     if not ok:
         bk_logger.error("Default directory also not writable: %s", message)
         return False

@@ -30,6 +30,7 @@ import tempfile
 import threading
 from http.client import responses as http_responses
 from os import path
+from pathlib import Path
 from typing import Optional, Union
 
 import bpy
@@ -47,10 +48,10 @@ TIMEOUT = (0.1, 1)
 # respawned - see handle_failed_reports / is_client_process_alive.
 POLL_TIMEOUT = (0.05, 0.5)
 
-# When the user's global_dir (default ~/blenderkit_data) is not writable - which
-# happens for sandboxed Blender installs (Microsoft Store, some Linux packages,
-# locked-down corporate environments) - we cannot copy the Blendkit-Client
-# binary into global_dir/client/bin/vX.Y.Z. In that case we fall back to
+# When the blendkit_client directory (default XDG_DATA_HOME/blendkit_client or LOCALAPPDATA/blendkit_client)
+# is not writable - which happens for sandboxed Blender installs (Microsoft Store, some Linux packages,
+# locked-down corporate environments) - then we cannot copy the Blendkit-Client
+# binary into blendkit_client/bin/vX.Y.Z. In that case we fall back to
 # running the binary in-place directly from the add-on directory.
 # This module-level flag is set once per Blender session and is sticky so all
 # subsequent calls (binary path, log path) consistently use the fallback.
@@ -868,7 +869,7 @@ def start_blenderkit_client():
     1. The caller (timer._maybe_start_client) has already verified that no live
        Client process exists - we only get here when a (re)start is warranted.
     2. Check we can actually run: open the log file, falling back to in-place
-       mode when global_dir is not writable (e.g. UWP virtualized location).
+       mode when blendkit_client is not writable (e.g. UWP virtualized location).
     3. Only then copy the binary into its install location. Doing the copy last
        means we touch the filesystem only once we are truly about to spawn;
        ensure_client_binary_installed() is a no-op when the binary is already
@@ -882,7 +883,7 @@ def start_blenderkit_client():
     if platform.system() == "Windows":
         creation_flags = subprocess.CREATE_NO_WINDOW
 
-    # 2. Check we can run: open the log file. If it fails (global_dir/client
+    # 2. Check we can run: open the log file. If it fails (blendkit_client dir
     # exists but is not writable - e.g. UWP virtualized location), switch to
     # in-place mode which redirects the log to the system temp dir.
     log_path = get_client_log_path()
@@ -1005,21 +1006,58 @@ def _is_pre_windows_10() -> bool:
 
 
 def get_client_directory() -> str:
-    """Get the path to the Blendkit-Client directory located in global_dir."""
-    global_dir = bpy.context.preferences.addons[__package__].preferences.global_dir  # type: ignore
-    directory = path.join(global_dir, "client")
-    return directory
+    r"""Get the path to the Blendkit-Client directory where all data for client are stored.
+    It mirrors blenderkit/bk_client:utils.go-clientDirectoryPath().
+
+    On Windows: `%LOCALAPPDATA%\blendkit_client`, e.g.: C:\Users\<Username>\AppData\Local\blendkit_client.
+    On Linux and MacOS: `$XDG_DATA_HOME/blendkit_client`, if not set then: `$HOME/.local/share/blendkit_client`,
+    following XDG Base Directory Specification (https://specifications.freedesktop.org/basedir/latest/#variables).
+    """
+    dirname = "blendkit_client"
+    os_name = platform.system().lower()
+    if os_name == "windows":
+        local_dir = os.getenv("LOCALAPPDATA") or path.join(
+            Path.home(), "AppData", "Local"
+        )
+        return path.join(local_dir, dirname)
+
+    # Linux, Macos and unexpected OSs
+    xdg_data_home = os.getenv("XDG_DATA_HOME")
+    if not xdg_data_home:
+        xdg_data_home = path.join(Path.home(), ".local", "share")
+    return path.join(xdg_data_home, dirname)
+
+
+def check_clientdir_permissions() -> tuple[bool, str]:
+    """Check if the user has the required permissions for the bk_client directory.
+    Verifies the directory can be created, written to, and files can be deleted.
+
+    Returns:
+        tuple: (ok: bool, message: str) - True if permissions are OK, False otherwise.
+    """
+    client_dir = get_client_directory()
+    ok, message = utils.check_dir_permissions(
+        client_dir,
+        "Blendkit_client directory",
+        purpose="Blendkit needs to save Client logs and binaries into this folder.",
+        user_configurable=False,
+    )
+    if ok:
+        bk_logger.info("Blendkit_client directory permissions are OK: %s", client_dir)
+    else:
+        bk_logger.error(message)
+    return ok, message
 
 
 def is_using_inplace_client() -> bool:
     """True if Blendkit-Client is being run in-place from the add-on directory
-    because we couldn't install it into global_dir/client/bin/vX.Y.Z.
+    because we couldn't install it into LOCALAPPDATA|XDG_DATA_HOME/blendkit_client/bin/vX.Y.Z.
     """
     return _use_inplace_client
 
 
 def _get_fallback_client_log_dir() -> str:
-    """Return a writable directory for the Client log when global_dir is not writable.
+    """Return a writable directory for the Client log when client_dir is not writable.
     Mirrors the temp-dir scheme used by paths.get_temp_dir() so the location is predictable.
     """
     try:
@@ -1042,9 +1080,9 @@ def _get_fallback_client_log_dir() -> str:
 
 def get_client_log_path() -> str:
     """Get path to Blendkit-Client log file.
-    Normally located in global_dir/client. If we are running the client in-place
-    (because global_dir is not writable), the log file is placed under the system
-    temp directory instead.
+    Normally located in LOCALAPPDATA/blendkit_client or XDG_DATA_HOME/blendkit_client.
+    If we are running the client in-place (because blendkit_client dir is not writable),
+    the log file is placed under the system temp directory instead.
     If the port is the default port 62485, the log file is named default.log,
     otherwise it is named client-<port>.log.
     """
@@ -1085,7 +1123,8 @@ def get_resolved_client_version() -> str:
 
 def get_preinstalled_client_path() -> str:
     """Get the path to the preinstalled Blendkit-Client binary - located in add-on directory.
-    This is the binary that is shipped with the add-on. It is copied to global_dir/client/vX.Y.Z on first run.
+    This is the binary that is shipped with the add-on.
+    It is copied to XDG_DATA_HOME|LOCALAPPDATA/blendkit_client/bin/vX.Y.Z on first run.
     """
     addon_dir = path.dirname(__file__)
     binary_name = decide_client_binary_name()
@@ -1097,9 +1136,10 @@ def get_preinstalled_client_path() -> str:
 
 def get_client_binary_path():
     """Get the path to the Blendkit-Client binary that should be executed.
-    Normally this is the copy in global_dir/client/bin/vX.Y.Z. We do not start
+    Normally this is the copy in LOCALAPPDATA/blendkit_client/bin/vX.Y.Z
+    or at XDG_DATA_HOME/blendkit_client/bin/vX.Y.Z. We do not start
     from the add-on directory because that might block update or delete of the
-    add-on. However, when global_dir is not writable (e.g. Microsoft Store
+    add-on. However, when blendkit_client is not writable (e.g. Microsoft Store
     Blender, sandboxed installs) we fall back to running the binary in-place
     from the add-on directory.
     Returns: (str, str) - path to the Client binary, version of the Client binary
@@ -1115,10 +1155,9 @@ def get_client_binary_path():
 
 def ensure_client_binary_installed():
     """Ensure that the Blendkit-Client binary is available for execution.
-    Preferred location is global_dir/client/bin/vX.Y.Z. If the binary is not
-    there yet, we copy it from the add-on directory blenderkit/client.
-    As a side effect, this function also creates the global_dir/client/bin/vX.Y.Z
-    directory.
+    Preferred location is on Windows LOCALAPPDATA/blendkit_client/bin/vX.Y.Z.
+    On Macos and Linux: XDG_DATA_HOME/blendkit_client/bin/vX.Y.Z.
+    If the binary is not there yet, we copy it from the add-on directory blenderkit/client.
     If the target directory is not writable (e.g. Microsoft Store Blender or
     other sandboxed installs), we switch the module into in-place mode and
     return without raising. The Client will then be started directly from the

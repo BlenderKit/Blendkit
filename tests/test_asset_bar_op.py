@@ -683,6 +683,68 @@ class TestAssetBarScrollUpdate(unittest.TestCase):
         self.assertFalse(dummy.button_scroll_down.visible)
         self.assertFalse(dummy.button_scroll_up.visible)
 
+    def test_scroll_update_after_failed_search_without_original_results(self):
+        dummy = SimpleNamespace(
+            hide_tooltip=Mock(),
+            button_scroll_down=SimpleNamespace(visible=True),
+            button_scroll_up=SimpleNamespace(visible=True),
+            _scroll_animating=False,
+            scroll_phase=0.0,
+            _update_grid_draw_offset=Mock(),
+            _aligned_max_offset=Mock(return_value=0),
+            _update_scroll_indicator=Mock(),
+            search_more=Mock(),
+            update_buttons=Mock(),
+            scroll_offset=5,
+            last_scroll_offset=5,
+            wcount=4,
+            hcount=1,
+        )
+        with patch.object(
+            asset_bar_op.search,
+            "get_active_history_step",
+            return_value={"search_results": [], "search_failed": True},
+        ):
+            asset_bar_op.BlenderKitAssetBarOperator.scroll_update(dummy, always=True)
+
+        self.assertEqual(dummy.scroll_offset, 0)
+        self.assertFalse(dummy.button_scroll_down.visible)
+        self.assertFalse(dummy.button_scroll_up.visible)
+        dummy.search_more.assert_not_called()
+        dummy.update_buttons.assert_called_once_with()
+
+    def test_scroll_update_prefetches_using_server_count(self):
+        dummy = SimpleNamespace(
+            hide_tooltip=Mock(),
+            button_scroll_down=SimpleNamespace(visible=True),
+            button_scroll_up=SimpleNamespace(visible=False),
+            _scroll_animating=False,
+            scroll_phase=0.0,
+            _update_grid_draw_offset=Mock(),
+            _aligned_max_offset=Mock(side_effect=lambda total: max(0, total - 4)),
+            _update_scroll_indicator=Mock(),
+            search_more=Mock(),
+            update_buttons=Mock(),
+            scroll_offset=0,
+            last_scroll_offset=-1,
+            wcount=4,
+            hcount=1,
+        )
+        with patch.object(
+            asset_bar_op.search,
+            "get_active_history_step",
+            return_value={
+                "search_results": [{}] * 4,
+                "search_results_orig": {"count": 10},
+            },
+        ):
+            asset_bar_op.BlenderKitAssetBarOperator.scroll_update(dummy, always=True)
+
+        dummy.search_more.assert_called_once_with()
+        self.assertFalse(dummy.button_scroll_down.visible)
+        self.assertTrue(dummy.button_scroll_up.visible)
+        dummy.update_buttons.assert_called_once_with()
+
     def test_disabled_smooth_scroll_uses_immediate_wheel_scrolling(self):
         prefs = SimpleNamespace(smooth_scroll=False)
         addon = SimpleNamespace(preferences=prefs)
