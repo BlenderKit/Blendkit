@@ -56,6 +56,7 @@ from . import (
     ratings,
     ratings_utils,
     search,
+    thumbnail_queue,
     ui,
     unlock_options,
     upload,
@@ -267,10 +268,13 @@ def prop_needed(layout, props, name, value: Any = "", is_not_filled: Any = ""):
     row.alert = False
 
 
-def draw_thumbnail_path(layout, props, name):
+def draw_thumbnail_path(layout, props, name, text=None):
     """Draw a plain-string path with an image-filtered browse button."""
     row = layout.row(align=True)
-    row.prop(props, name)
+    if text is None:
+        row.prop(props, name)
+    else:
+        row.prop(props, name, text=text)
     row.context_pointer_set("blenderkit_thumbnail_target", props)
     row.operator_context = "INVOKE_DEFAULT"
     op = row.operator("wm.blenderkit_select_thumbnail", text="", icon="FILE_FOLDER")
@@ -732,6 +736,283 @@ def draw_wire_thumbnail_upload_panel(layout, props):
     box.template_icon(icon_value=tex.image.preview.icon_id, scale=6.0)
 
 
+# Shared icon vocabulary of the thumbnail UI (upload panel and generator
+# dialog), so the same thing always looks the same:
+#   type of thumbnail ..... THUMBNAIL_TYPE_ICONS
+#   remove from a list .... X        delete files on disk .. TRASH
+#   stop renders .......... CANCEL   render / generate ..... RENDER_STILL
+THUMBNAIL_TYPE_ICONS = thumbnail_queue.TYPE_ICONS
+
+CANDIDATE_STATE_ICONS = {
+    "QUEUED": "TIME",
+    "RENDERING": "RENDER_STILL",
+    "FAILED": "ERROR",
+    "INTERRUPTED": "CANCEL",
+}
+
+CANDIDATE_STATE_TEXT = {
+    "QUEUED": "Waiting",
+    "RENDERING": "Rendering...",
+    "FAILED": "Failed",
+    "INTERRUPTED": "Interrupted",
+}
+
+# Default prompts of the generating-state properties. They repeat what the
+# alert-colored empty path field already says, so the section hides them.
+_DEFAULT_THUMBNAIL_PROMPTS = (
+    "Please add thumbnail",
+    "Please add wireframe thumbnail",
+)
+
+
+def draw_section_header(layout: UILayout, text: str, icon: str) -> UILayout:
+    """Draw a section title and return a right-aligned row for its buttons.
+
+    Used by the upload panel and the thumbnail generator dialog so their
+    sections share one look.
+
+    Args:
+        layout: Layout of the section, usually a box.
+        text: Section title.
+        icon: Section icon.
+
+    Returns:
+        A right-aligned row for buttons at the end of the title line.
+    """
+    row = layout.row(align=True)
+    row.label(text=text, icon=icon)
+    buttons = row.row(align=True)
+    buttons.alignment = "RIGHT"
+    return buttons
+
+
+def _redraw_when_loaded() -> None:
+    """Redraw the UI shortly, after a queued preview load has run.
+
+    Previews load through tasks_queue after the panel was drawn, and nothing
+    else redraws the panel, so without this the preview only appears once the
+    mouse moves over it.
+    """
+    if bpy.app.timers.is_registered(_redraw_ui_once):
+        return
+    bpy.app.timers.register(_redraw_ui_once, first_interval=0.3)
+
+
+def _redraw_ui_once() -> None:
+    thumbnail_queue.redraw_ui()
+
+
+def _draw_slot_preview(layout: UILayout, image_path: str, texture_name: str) -> None:
+    """Draw a slot's image, or one short line saying why there is none.
+
+    Args:
+        layout: Column of the slot.
+        image_path: The slot's path, possibly relative to the .blend ("//").
+        texture_name: Hidden texture used to show the image.
+    """
+    if not image_path:
+        hint = layout.row()
+        hint.active = False
+        hint.label(text="No image yet", icon="IMAGE_DATA")
+        return
+    # Check the file first: get_texture_ui keeps re-queuing loads of a
+    # missing file on every redraw.
+    if not os.path.isfile(bpy.path.abspath(image_path)):
+        hint = layout.row()
+        hint.alert = True
+        hint.label(text="File not found", icon="ERROR")
+        return
+    tex = autothumb.get_texture_ui(image_path, texture_name)
+    if tex and tex.image:
+        layout.template_icon(icon_value=tex.image.preview.icon_id, scale=6.0)
+        return
+    hint = layout.row()
+    hint.active = False
+    hint.label(text="Loading preview...", icon="TIME")
+    _redraw_when_loaded()
+
+
+def _draw_thumbnail_slot(
+    layout: UILayout,
+    props: Any,
+    kind: str,
+    show_title: bool,
+) -> None:
+    """Draw one thumbnail slot: title, path field, preview and status.
+
+    The path comes before the preview so that two slots side by side keep
+    their titles and path fields on the same lines whether or not they
+    have an image.
+
+    Args:
+        layout: Column to draw into.
+        props: The asset's upload properties.
+        kind: "REGULAR" or "WIREFRAME".
+        show_title: Draw the slot title; only needed with two slots.
+    """
+    is_wire = kind == "WIREFRAME"
+    name = "wire_thumbnail" if is_wire else "thumbnail"
+    state_attr = (
+        "wire_thumbnail_generating_state" if is_wire else "thumbnail_generating_state"
+    )
+    value = getattr(props, name, "")
+    if show_title:
+        title = "Wireframe (optional)" if is_wire else "Regular"
+        layout.label(text=title, icon=THUMBNAIL_TYPE_ICONS[kind])
+    row = layout.row()
+    # The regular thumbnail is required, the wireframe one is optional.
+    row.alert = not value and not is_wire
+    draw_thumbnail_path(row, props, name, text="")
+    _draw_slot_preview(
+        layout, value, ".upload_preview_wire" if is_wire else ".upload_preview"
+    )
+    state = getattr(props, state_attr, "")
+    if state and not state.startswith(_DEFAULT_THUMBNAIL_PROMPTS):
+        # Narrower wrapping when two slots share the panel width.
+        utils.label_multiline(layout, text=state, width=150 if show_title else -1)
+
+
+def draw_thumbnail_queue_status(
+    layout: UILayout, ob: bpy.types.Object, props: Any
+) -> None:
+    """Draw the render queue progress of an asset with a cancel button.
+
+    Args:
+        layout: Layout to draw into.
+        ob: The asset's root object.
+        props: The asset's upload properties.
+    """
+    rendering, waiting = thumbnail_queue.queue_counts(ob.name)
+    if not rendering and not waiting:
+        return
+    row = layout.row(align=True)
+    if rendering:
+        if thumbnail_queue.running_kind(ob.name) == "WIREFRAME":
+            state = props.wire_thumbnail_generating_state or "Rendering wireframe"
+        else:
+            state = props.thumbnail_generating_state or "Rendering"
+        text = f"{state}  ({waiting} waiting)" if waiting else state
+    else:
+        text = f"{waiting} render(s) waiting for another asset"
+    row.label(text=text, icon="TIME")
+    row.operator("object.blenderkit_cancel_thumbnail_queue", text="", icon="CANCEL")
+
+
+def draw_thumbnail_candidates(layout: UILayout, props: Any) -> None:
+    """Draw the gallery of rendered thumbnails the author can pick from.
+
+    Args:
+        layout: Layout to draw into.
+        props: The asset's upload properties.
+    """
+    candidates = props.thumbnail_candidates
+    if len(candidates) == 0:
+        return
+    header = layout.row(align=True)
+    title = header.row(align=True)
+    title.alignment = "LEFT"
+    title.prop(
+        props,
+        "show_thumbnail_candidates",
+        text=f"Rendered ({len(candidates)})",
+        icon="TRIA_DOWN" if props.show_thumbnail_candidates else "TRIA_RIGHT",
+        emboss=False,
+    )
+    buttons = header.row(align=True)
+    buttons.alignment = "RIGHT"
+    buttons.operator(
+        "object.blenderkit_clear_thumbnail_candidates", text="Clear unused", icon="X"
+    )
+    if not props.show_thumbnail_candidates:
+        return
+
+    grid = layout.grid_flow(
+        row_major=True, columns=3, even_columns=True, even_rows=True, align=False
+    )
+    # Newest renders first, so the result of the last click is on top.
+    for candidate in reversed(candidates):
+        cell = grid.column(align=True)
+        state = thumbnail_queue.display_state(candidate)
+        is_active = thumbnail_queue.is_active_thumbnail(props, candidate)
+        icon_id = thumbnail_queue.get_preview_icon(candidate)
+        if not icon_id:
+            # Same-size placeholder keeps the gallery rows even.
+            icon_id = thumbnail_queue.get_placeholder_icon(
+                "NOT_READY" if state in {"QUEUED", "RENDERING"} else "NOT_AVAILABLE"
+            )
+        if icon_id:
+            cell.template_icon(icon_value=icon_id, scale=4.0)
+        cell.label(
+            text=candidate.name,
+            icon=THUMBNAIL_TYPE_ICONS.get(candidate.kind, "IMAGE_DATA"),
+        )
+        row = cell.row(align=True)
+        if state == "DONE":
+            use = row.operator(
+                "object.blenderkit_use_thumbnail_candidate",
+                text="In use" if is_active else "Use",
+                icon="CHECKBOX_HLT" if is_active else "CHECKBOX_DEHLT",
+                depress=is_active,
+            )
+            use.uid = candidate.uid
+            zoom = row.operator(
+                "object.blenderkit_preview_thumbnail_candidate",
+                text="",
+                icon="VIEWZOOM",
+            )
+            zoom.uid = candidate.uid
+        else:
+            row.label(
+                text=CANDIDATE_STATE_TEXT.get(state, state.title()),
+                icon=CANDIDATE_STATE_ICONS.get(state, "IMAGE"),
+            )
+        remove = row.operator(
+            "object.blenderkit_remove_thumbnail_candidate", text="", icon="TRASH"
+        )
+        remove.uid = candidate.uid
+
+
+def draw_thumbnails_section(layout: UILayout, ob: bpy.types.Object, props: Any) -> None:
+    """Draw everything about model thumbnails in one box.
+
+    Slots (preview and path for the regular and, with experimental features,
+    the wireframe thumbnail) side by side, then one generate button, the
+    render queue status and the gallery of rendered thumbnails.
+
+    Args:
+        layout: Panel layout.
+        ob: The asset's root object.
+        props: The asset's upload properties.
+    """
+    # Wireframe thumbnails are experimental; they are optional and only
+    # uploaded when a valid image is in their slot.
+    wire_enabled = utils.experimental_enabled()
+    box = layout.box()
+    draw_section_header(box, "Thumbnails", "IMAGE_DATA")
+
+    slots = box.row()
+    _draw_thumbnail_slot(slots.column(), props, "REGULAR", show_title=wire_enabled)
+    if wire_enabled:
+        _draw_thumbnail_slot(slots.column(), props, "WIREFRAME", show_title=True)
+
+    # The background thumbnailer needs Blender 4.2+ and a supported engine.
+    if bpy.context.scene.render.engine in ACCEPTABLE_ENGINES and bpy.app.version >= (
+        4,
+        2,
+        0,
+    ):
+        row = box.row()
+        row.scale_y = 1.3
+        row.operator_context = "INVOKE_DEFAULT"
+        row.operator(
+            "object.blenderkit_generate_thumbnail",
+            text="Generate thumbnails...",
+            icon="RENDER_STILL",
+        )
+    draw_thumbnail_queue_status(box, ob, props)
+    draw_thumbnail_candidates(box, props)
+
+
 def draw_panel_model_upload(self, context):
     """Draw upload panel for model and printable assets"""
     ob = utils.get_active_model()
@@ -752,73 +1033,7 @@ def draw_panel_model_upload(self, context):
             col = layout.column()
             prop_needed(col, props, "photo_thumbnail", props.photo_thumbnail)
 
-    # Wireframe thumbnail is an experimental feature. When enabled, the regular
-    # "Generate thumbnail" dialog exposes a Regular/Wireframe switch that renders
-    # into this slot. The wireframe thumbnail is optional and only uploaded when a
-    # valid image is provided here.
-    wire_upload_enabled = utils.experimental_enabled()
-
-    # Thumbnail previews. When the experimental wireframe feature is enabled show
-    # the regular and wireframe previews side by side so both can be reviewed at
-    # the same time; otherwise just show the regular preview.
-    preview_row = layout.row()
-    reg_preview = preview_row.column()
-    reg_preview.enabled = not props.is_generating_thumbnail
-    if wire_upload_enabled:
-        reg_preview.label(text="Regular")
-    draw_thumbnail_upload_panel(reg_preview, props)
-
-    if wire_upload_enabled:
-        wire_preview = preview_row.column()
-        wire_preview.enabled = not getattr(props, "is_generating_wire_thumbnail", False)
-        wire_preview.label(text="Wireframe")
-        draw_wire_thumbnail_upload_panel(wire_preview, props)
-
-    col = layout.column()
-
-    if props.is_generating_thumbnail:
-        col.enabled = False
-
-    prop_needed(col, props, "thumbnail", props.thumbnail)
-    # Thumbnail generation relies on the background thumbnailer which requires
-    # Blender 4.2+, so only expose the button on supported versions.
-    if bpy.context.scene.render.engine in ACCEPTABLE_ENGINES and bpy.app.version >= (
-        4,
-        2,
-        0,
-    ):
-        col.operator_context = "INVOKE_DEFAULT"
-        op = col.operator(
-            "object.blenderkit_generate_thumbnail",
-            text="Generate thumbnail",
-            icon="IMAGE",
-        )
-
-    if wire_upload_enabled:
-        col = layout.column()
-        if getattr(props, "is_generating_wire_thumbnail", False):
-            col.enabled = False
-        draw_thumbnail_path(col, props, "wire_thumbnail")
-
-    if props.is_generating_thumbnail:
-        row = layout.row(align=True)
-        row.label(text=props.thumbnail_generating_state)
-        op = row.operator("object.kill_bg_process", text="", icon="CANCEL")
-        op.process_source = asset_type
-        op.process_type = "THUMBNAILER"
-    elif props.thumbnail_generating_state != "":
-        utils.label_multiline(layout, text=props.thumbnail_generating_state)
-
-    # must be experimental feature enabled
-    if wire_upload_enabled:
-        if getattr(props, "is_generating_wire_thumbnail", False):
-            row = layout.row(align=True)
-            row.label(text=props.wire_thumbnail_generating_state)
-            op = row.operator("object.kill_bg_process", text="", icon="CANCEL")
-            op.process_source = asset_type
-            op.process_type = "THUMBNAILER"
-        elif getattr(props, "wire_thumbnail_generating_state", "") != "":
-            utils.label_multiline(layout, text=props.wire_thumbnail_generating_state)
+    draw_thumbnails_section(layout, ob, props)
 
     # Only show these properties for MODEL type
     if asset_type == "MODEL":

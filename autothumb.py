@@ -23,6 +23,7 @@ import random
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import bpy
 from bpy.props import (
@@ -393,7 +394,7 @@ def get_thumbnailer_args(script_name, thumbnailer_filepath, datafile, api_key):
 def start_model_thumbnailer(
     self=None, json_args=None, props=None, wait=False, add_bg_process=True
 ):
-    """Start Blender in background and render the thumbnail."""
+    """Start Blender in background to render a thumbnail; return the process or None."""
     SCRIPT_NAME = "autothumb_model_bg.py"
     thumbnail_upload_type = (
         json_args.get("thumbnail_upload_type") if json_args else None
@@ -429,8 +430,10 @@ def start_model_thumbnailer(
         with open(datafile, "w", encoding="utf-8") as s:
             json.dump(json_args, s, ensure_ascii=False, indent=4)
     except Exception as e:
-        self.report({"WARNING"}, f"Error while exporting file: {e}")
-        return {"FINISHED"}
+        if self is not None:
+            self.report({"WARNING"}, f"Error while exporting file: {e}")
+        bk_logger.warning("Error while exporting thumbnailer data: %s", e)
+        return None
     args = get_thumbnailer_args(
         SCRIPT_NAME,
         paths.get_thumbnailer_filepath(),
@@ -481,6 +484,7 @@ def start_model_thumbnailer(
         while proc.poll() is None:
             stdout_data, stderr_data = proc.communicate()
             bk_logger.info(stdout_data, stderr_data)
+    return proc
 
 
 def start_material_thumbnailer(
@@ -609,31 +613,121 @@ class GenerateThumbnailOperator(bpy.types.Operator):
             return
         settings = get_thumbnail_settings()
         layout = self.layout
-        layout.label(text="thumbnailer settings")
+        is_wire = experimental and self.thumbnail_type == "WIREFRAME"
+
+        # Render settings: preview of the camera setup on the left, the
+        # settings that go into a queue entry on the right.
+        box = layout.box()
+        ui_panels.draw_section_header(box, "Render settings", "PREFERENCES")
+        # The regular/wireframe switch is experimental. Non-experimental users
+        # always get a regular Cycles thumbnail, so the switch is hidden.
+        if experimental:
+            box.row().prop(self, "thumbnail_type", expand=True)
+        split = box.split(factor=0.35)
         # Preview image for the selected snap + angle combination. Files are
         # named "<SNAP>_<ANGLE>.png" in thumbnails/thumbnail_angles/.
         from . import icons
 
         angles_pcoll = icons.icon_collections.get("thumbnail_angles")
+        preview = None
         if angles_pcoll is not None:
             preview_key = f"{settings.thumbnail_snap_to}_{settings.thumbnail_angle}"
             preview = angles_pcoll.get(preview_key)
-            if preview is not None:
-                layout.template_icon(icon_value=preview.icon_id, scale=6.0)
-        # The regular/wireframe switch and the render engine choice are
-        # experimental. Non-experimental users always get a regular Cycles
-        # thumbnail, so these controls are hidden.
-        if experimental:
-            layout.prop(self, "thumbnail_type")
-        layout.prop(settings, "thumbnail_background_lightness")
+        left = split.column()
+        if preview is not None:
+            left.template_icon(icon_value=preview.icon_id, scale=6.0)
+        col = split.column()
+        col.prop(settings, "thumbnail_angle", text="Angle")
+        col.prop(settings, "thumbnail_snap_to", text="Snap to")
+        background = col.row()
+        # Wireframes always render on a fixed dark background.
+        background.active = not is_wire
+        background.prop(
+            settings, "thumbnail_background_lightness", text="Background", slider=True
+        )
         # for printable models
         if asset_type == "PRINTABLE":
-            layout.prop(settings, "thumbnail_material_color")
-        layout.prop(settings, "thumbnail_angle")
-        layout.prop(settings, "thumbnail_snap_to")
-        layout.prop(settings, "thumbnail_samples")
-        layout.prop(settings, "thumbnail_resolution")
-        layout.prop(settings, "thumbnail_denoising")
+            col.prop(settings, "thumbnail_material_color", text="Material")
+        col.prop(settings, "thumbnail_samples", text="Samples")
+        col.prop(settings, "thumbnail_resolution", text="Resolution")
+        col.prop(settings, "thumbnail_denoising", text="Denoise")
+
+        self.draw_render_queue(layout, settings, ob)
+
+    def draw_render_queue(
+        self, layout: bpy.types.UILayout, settings: Any, ob: bpy.types.Object
+    ) -> None:
+        """Draw the queue of settings that the Render button renders.
+
+        Args:
+            layout: Dialog layout.
+            settings: The global BlenderKitThumbnailSettings.
+            ob: The asset's root object.
+        """
+        from . import thumbnail_queue, ui_panels
+
+        experimental = utils.experimental_enabled()
+        queue = settings.render_queue
+        box = layout.box()
+        header_buttons = ui_panels.draw_section_header(
+            box, f"Render queue ({len(queue)})", "PRESET"
+        )
+        if len(queue) > 0:
+            header_buttons.operator(
+                "object.blenderkit_thumbnail_queue_clear", text="Clear", icon="X"
+            )
+
+        # Entries take the type chosen above; only experimental users can
+        # pick Wireframe.
+        thumbnail_type = self.thumbnail_type if experimental else "REGULAR"
+        buttons = box.row(align=True)
+        op = buttons.operator(
+            "object.blenderkit_thumbnail_queue_add",
+            text="Add current settings",
+            icon="ADD",
+        )
+        op.thumbnail_type = thumbnail_type
+        op = buttons.operator(
+            "object.blenderkit_thumbnail_queue_add",
+            text="Add all angles",
+            icon="VIEW_CAMERA",
+        )
+        op.all_angles = True
+        op.thumbnail_type = thumbnail_type
+
+        entries = box.column(align=True)
+        for i, entry in enumerate(queue):
+            row = entries.row(align=True)
+            # Saved wireframe entries are skipped without experimental features.
+            row.active = experimental or entry.thumbnail_type == "REGULAR"
+            row.label(
+                text=f"{i + 1}. {thumbnail_queue.queue_entry_label(entry)}",
+                icon=ui_panels.THUMBNAIL_TYPE_ICONS[entry.thumbnail_type],
+            )
+            op = row.operator(
+                "object.blenderkit_thumbnail_queue_remove", text="", icon="X"
+            )
+            op.index = i
+
+        renderable = sum(
+            1 for e in queue if experimental or e.thumbnail_type == "REGULAR"
+        )
+        if renderable == 0:
+            box.label(
+                text="Queue is empty: Render makes one image with the settings above",
+                icon="INFO",
+            )
+        else:
+            box.label(
+                text=f"Render makes {renderable} images, one per queued entry",
+                icon="INFO",
+            )
+        rendering, waiting = thumbnail_queue.queue_counts(ob.name)
+        if rendering or waiting:
+            box.label(
+                text=f"{rendering + waiting} render(s) of this asset still running",
+                icon="TIME",
+            )
 
     def execute(self, context):
         experimental = utils.experimental_enabled()
@@ -648,104 +742,72 @@ class GenerateThumbnailOperator(bpy.types.Operator):
         if not utils.elevated_experimental_enabled():
             reset_thumbnail_render_engine(settings)
 
-        is_wire = experimental and self.thumbnail_type == "WIREFRAME"
-
         tempdir = tempfile.mkdtemp()
-        blend_name = (
-            "thumbnailer_wf_blenderkit" if is_wire else "thumbnailer_blenderkit"
-        )
-        filepath = os.path.join(tempdir, blend_name + ".blend")
+        filepath = os.path.join(tempdir, "thumbnailer_blenderkit.blend")
 
         path_can_be_relative = True
         thumb_dir = os.path.dirname(bpy.data.filepath)
         if thumb_dir == "":
             thumb_dir = tempdir
             path_can_be_relative = False
-
         an_slug = paths.slugify(asset.name)
-        if is_wire:
-            # add suffix to distinguish from regular thumbnail
-            an_slug += "_wf"
-
-        thumb_path = os.path.join(thumb_dir, an_slug)
-
-        if path_can_be_relative:
-            rel_thumb_path = f"//{an_slug}"
-        else:
-            rel_thumb_path = thumb_path
-
-        i = 0
-        while os.path.isfile(thumb_path + ".jpg"):
-            thumb_name = f"{an_slug}_{str(i).zfill(4)}"
-            thumb_path = os.path.join(thumb_dir, thumb_name)
-            if path_can_be_relative:
-                rel_thumb_path = f"//{thumb_name}"
-
-            i += 1
-
-        if is_wire:
-            bkit.is_generating_wire_thumbnail = True
-            bkit.wire_thumbnail = rel_thumb_path + ".jpg"
-            bkit.wire_thumbnail_generating_state = "Saving .blend file"
-        else:
-            bkit.is_generating_thumbnail = True
-            bkit.thumbnail = rel_thumb_path + ".jpg"
-            bkit.thumbnail_generating_state = "Saving .blend file"
 
         # if this isn't here, blender crashes.
         if bpy.app.version >= (3, 0, 0):
             bpy.context.preferences.filepaths.file_preview_type = "NONE"
         # save a copy of actual scene but don't interfere with the users models
-
         bpy.ops.wm.save_as_mainfile(filepath=filepath, compress=False, copy=True)
         # get all included objects
-        obs = utils.get_hierarchy(asset)
-        obnames = []
-        for ob in obs:
-            obnames.append(ob.name)
+        obnames = [ob.name for ob in utils.get_hierarchy(asset)]
         # asset type can be model or printable
-        ui_props = bpy.context.window_manager.blenderkitUI
-        asset_type = ui_props.asset_type
+        asset_type = bpy.context.window_manager.blenderkitUI.asset_type
         args_dict = {
             "type": asset_type,
             "asset_name": asset.name,
             "filepath": filepath,
-            "thumbnail_path": thumb_path,
             "tempdir": tempdir,
-        }
-        thumbnail_args = {
-            "type": asset_type,
             "models": str(obnames),
-            "thumbnail_angle": settings.thumbnail_angle,
-            "thumbnail_snap_to": settings.thumbnail_snap_to,
-            "thumbnail_material_color": (
-                settings.thumbnail_material_color[0],
-                settings.thumbnail_material_color[1],
-                settings.thumbnail_material_color[2],
-            ),
-            "thumbnail_resolution": settings.thumbnail_resolution,
-            "thumbnail_samples": settings.thumbnail_samples,
-            "thumbnail_denoising": settings.thumbnail_denoising,
-            "thumbnail_background_lightness": settings.thumbnail_background_lightness,
         }
-        if is_wire:
-            # Wireframe renders in Cycles with a fixed dark background.
-            thumbnail_args["thumbnail_render_type"] = "WIREFRAME"
-            thumbnail_args["thumbnail_upload_type"] = "wire_thumbnail"
-        else:
-            thumbnail_args["thumbnail_render_engine"] = settings.thumbnail_render_engine
 
-        args_dict.update(thumbnail_args)
+        # Render every entry of the render queue, or the current settings once
+        # when the queue is empty. Each render becomes a candidate on the asset
+        # and the author picks which one fills the thumbnail (or wireframe)
+        # slot. All jobs of this click share the .blend copy saved above, so
+        # they render the scene as it was when the author clicked.
+        from . import thumbnail_queue
 
-        start_model_thumbnailer(
-            self, json_args=args_dict, props=asset.blenderkit, wait=False
-        )
+        entries = [
+            (entry, entry.thumbnail_type)
+            for entry in settings.render_queue
+            # Wireframe thumbnails are experimental; skip them for other users.
+            if experimental or entry.thumbnail_type == "REGULAR"
+        ]
+        if not entries:
+            entries = [(settings, self.thumbnail_type)]
+        use_selected_engine = utils.elevated_experimental_enabled()
+        for entry, kind in entries:
+            uid = thumbnail_queue.new_uid()
+            stem = thumbnail_queue.candidate_file_stem(an_slug, uid, kind)
+            job_args = dict(args_dict)
+            job_args.update(
+                thumbnail_queue.job_settings(entry, use_selected_engine, kind)
+            )
+            job_args["thumbnail_path"] = os.path.join(thumb_dir, stem)
+            if path_can_be_relative:
+                jpg_path = f"//{stem}.jpg"
+            else:
+                jpg_path = job_args["thumbnail_path"] + ".jpg"
+            thumbnail_queue.enqueue(asset, uid, jpg_path, job_args)
+        bkit.show_thumbnail_candidates = True
+        self.report({"INFO"}, f"Started {len(entries)} thumbnail render(s)")
         return {"FINISHED"}
 
     def invoke(self, context, event):
         wm = context.window_manager
-
-        return wm.invoke_props_dialog(self, width=400)
+        try:
+            return wm.invoke_props_dialog(self, width=500, confirm_text="Render")
+        except TypeError:  # confirm_text needs Blender 4.1+
+            return wm.invoke_props_dialog(self, width=500)
 
 
 class ReGenerateThumbnailOperator(bpy.types.Operator):
