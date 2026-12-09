@@ -162,20 +162,24 @@ def thumbnail_material_color_prop(update=None):
     )
 
 
+# Preview objects of material thumbnails.
+thumbnail_generator_types = (
+    ("BALL", "Ball", ""),
+    (
+        "BALL_COMPLEX",
+        "Ball complex",
+        "Complex ball to highlight edgewear or material thickness",
+    ),
+    ("FLUID", "Fluid", "Fluid"),
+    ("CLOTH", "Cloth", "Cloth"),
+    ("HAIR", "Hair", "Hair  "),
+)
+
+
 def thumbnail_generator_type_prop(update=None):
     return EnumProperty(
         name="Thumbnail Style",
-        items=(
-            ("BALL", "Ball", ""),
-            (
-                "BALL_COMPLEX",
-                "Ball complex",
-                "Complex ball to highlight edgewear or material thickness",
-            ),
-            ("FLUID", "Fluid", "Fluid"),
-            ("CLOTH", "Cloth", "Cloth"),
-            ("HAIR", "Hair", "Hair  "),
-        ),
+        items=thumbnail_generator_types,
         description="Style of asset",
         default="BALL",
         update=update,
@@ -490,19 +494,7 @@ def start_model_thumbnailer(
 def start_material_thumbnailer(
     self=None, json_args=None, props=None, wait=False, add_bg_process=True
 ):
-    """Start Blender in background and render the thumbnail.
-
-    Parameters
-    ----------
-    self
-    json_args - all arguments:
-    props - blenderkit upload props with thumbnail settings, to communicate back, if not present, not used.
-    wait - wait for the rendering to finish
-
-    Returns
-    -------
-
-    """
+    """Start Blender in background to render a material thumbnail; return the process or None."""
     SCRIPT_NAME = "autothumb_material_bg.py"
     if props:
         props.is_generating_thumbnail = True
@@ -520,8 +512,10 @@ def start_material_thumbnailer(
         with open(datafile, "w", encoding="utf-8") as s:
             json.dump(json_args, s, ensure_ascii=False, indent=4)
     except Exception as e:
-        self.report({"WARNING"}, f"Error while exporting file: {e}")
-        return {"FINISHED"}
+        bk_logger.warning("Error while exporting file: %s", e)
+        if self is not None:
+            self.report({"WARNING"}, f"Error while exporting file: {e}")
+        return None
 
     args = get_thumbnailer_args(
         SCRIPT_NAME,
@@ -570,6 +564,7 @@ def start_material_thumbnailer(
         while proc.poll() is None:
             stdout_data, stderr_data = proc.communicate()
             bk_logger.info(stdout_data, stderr_data)
+    return proc
 
 
 class GenerateThumbnailOperator(bpy.types.Operator):
@@ -722,7 +717,7 @@ class GenerateThumbnailOperator(bpy.types.Operator):
                 text=f"Render makes {renderable} images, one per queued entry",
                 icon="INFO",
             )
-        rendering, waiting = thumbnail_queue.queue_counts(ob.name)
+        rendering, waiting = thumbnail_queue.queue_counts(ob)
         if rendering or waiting:
             box.label(
                 text=f"{rendering + waiting} render(s) of this asset still running",
@@ -982,18 +977,107 @@ class GenerateMaterialThumbnailOperator(bpy.types.Operator):
         ui_panels.set_overlay_panel_active()
         layout = self.layout
         settings = get_thumbnail_settings()
-        layout.prop(settings, "thumbnail_generator_type")
-        layout.prop(settings, "thumbnail_scale")
-        layout.prop(settings, "thumbnail_background")
-        if settings.thumbnail_background:
-            layout.prop(settings, "thumbnail_background_lightness")
-        layout.prop(settings, "thumbnail_resolution")
-        layout.prop(settings, "thumbnail_samples")
-        layout.prop(settings, "thumbnail_denoising")
-        layout.prop(settings, "adaptive_subdivision")
+
+        box = layout.box()
+        ui_panels.draw_section_header(box, "Render settings", "PREFERENCES")
+        col = box.column()
+        col.use_property_split = True
+        col.use_property_decorate = False
+        col.prop(settings, "thumbnail_generator_type", text="Style")
+        col.prop(settings, "thumbnail_scale", text="Object size")
+        col.prop(settings, "thumbnail_background", text="Background")
+        sub = col.column()
+        sub.active = settings.thumbnail_background
+        sub.prop(settings, "thumbnail_background_lightness", text="Lightness")
+        col.prop(settings, "thumbnail_samples", text="Samples")
+        col.prop(settings, "thumbnail_resolution", text="Resolution")
+        col.prop(settings, "thumbnail_denoising", text="Denoise")
+        col.prop(settings, "adaptive_subdivision", text="Adaptive subdivide")
+
+        mat = utils.get_active_asset()
+        self.draw_render_queue(layout, settings, mat)
+
+    def draw_render_queue(
+        self, layout: bpy.types.UILayout, settings: Any, mat: Any
+    ) -> None:
+        """Draw the queue of material settings that the Render button renders.
+
+        Args:
+            layout: Dialog layout.
+            settings: The global BlenderKitThumbnailSettings.
+            mat: The material being uploaded, or None.
+        """
+        from . import thumbnail_queue, ui_panels
+
+        queue = settings.material_render_queue
+        box = layout.box()
+        header_buttons = ui_panels.draw_section_header(
+            box, f"Render queue ({len(queue)})", "PRESET"
+        )
+        if len(queue) > 0:
+            op = header_buttons.operator(
+                "object.blenderkit_thumbnail_queue_clear", text="Clear", icon="X"
+            )
+            op.queue = "MATERIAL"
+
+        buttons = box.row(align=True)
+        op = buttons.operator(
+            "object.blenderkit_thumbnail_queue_add",
+            text="Add current settings",
+            icon="ADD",
+        )
+        op.queue = "MATERIAL"
+        op = buttons.operator(
+            "object.blenderkit_thumbnail_queue_add",
+            text="Add all styles",
+            icon="MATERIAL",
+        )
+        op.queue = "MATERIAL"
+        op.all_styles = True
+
+        entries = box.column(align=True)
+        for i, entry in enumerate(queue):
+            row = entries.row(align=True)
+            row.label(
+                text=f"{i + 1}. {thumbnail_queue.material_queue_entry_label(entry)}",
+                icon="MATERIAL",
+            )
+            op = row.operator(
+                "object.blenderkit_thumbnail_queue_remove", text="", icon="X"
+            )
+            op.queue = "MATERIAL"
+            op.index = i
+
+        if len(queue) == 0:
+            box.label(
+                text="Queue is empty: Render makes one image with the settings above",
+                icon="INFO",
+            )
+        else:
+            box.label(
+                text=f"Render makes {len(queue)} images, one per queued entry",
+                icon="INFO",
+            )
+        if mat is not None:
+            rendering, waiting = thumbnail_queue.queue_counts(mat)
+            if rendering or waiting:
+                box.label(
+                    text=f"{rendering + waiting} render(s) of this asset still running",
+                    icon="TIME",
+                )
 
     def execute(self, context):
+        from . import thumbnail_queue
+
         asset = bpy.context.active_object.active_material
+        if asset is None:
+            self.report({"WARNING"}, "The active object has no material")
+            return {"CANCELLED"}
+        bkit = asset.blenderkit
+        settings = get_thumbnail_settings()
+        if not utils.elevated_experimental_enabled():
+            reset_thumbnail_render_engine(settings)
+
         tempdir = tempfile.mkdtemp()
         filepath = os.path.join(tempdir, "material_thumbnailer_cycles.blend")
         # if this isn't here, blender crashes.
@@ -1010,57 +1094,49 @@ class GenerateMaterialThumbnailOperator(bpy.types.Operator):
             path_can_be_relative = False
         an_slug = paths.slugify(asset.name)
 
-        thumb_path = os.path.join(thumb_dir, an_slug)
-
-        if path_can_be_relative:
-            rel_thumb_path = os.path.join("//", an_slug)
-        else:
-            rel_thumb_path = thumb_path
-
-        # auto increase number of the generated thumbnail.
-        i = 0
-        while os.path.isfile(thumb_path + ".png"):
-            thumb_path = os.path.join(thumb_dir, an_slug + "_" + str(i).zfill(4))
-            rel_thumb_path = os.path.join("//", an_slug + "_" + str(i).zfill(4))
-            i += 1
-
-        asset.blenderkit.thumbnail = rel_thumb_path + ".png"
-        bkit = asset.blenderkit
-        settings = get_thumbnail_settings()
-
-        if not utils.elevated_experimental_enabled():
-            reset_thumbnail_render_engine(settings)
-
         args_dict = {
             "type": "material",
             "asset_name": asset.name,
             "filepath": filepath,
-            "thumbnail_path": thumb_path,
             "tempdir": tempdir,
-        }
-
-        thumbnail_args = {
-            "thumbnail_render_engine": settings.thumbnail_render_engine,
-            "thumbnail_type": settings.thumbnail_generator_type,
-            "thumbnail_scale": settings.thumbnail_scale,
-            "thumbnail_background": settings.thumbnail_background,
-            "thumbnail_background_lightness": settings.thumbnail_background_lightness,
-            "thumbnail_resolution": settings.thumbnail_resolution,
-            "thumbnail_samples": settings.thumbnail_samples,
-            "thumbnail_denoising": settings.thumbnail_denoising,
-            "adaptive_subdivision": settings.adaptive_subdivision,
             "texture_size_meters": bkit.texture_size_meters,
         }
-        args_dict.update(thumbnail_args)
-        start_material_thumbnailer(
-            self, json_args=args_dict, props=asset.blenderkit, wait=False
-        )
 
+        # Render every entry of the material render queue, or the current
+        # settings once when the queue is empty. Each render becomes a
+        # candidate on the material and the author picks which one to use.
+        entries = list(settings.material_render_queue) or [settings]
+        use_selected_engine = utils.elevated_experimental_enabled()
+        for entry in entries:
+            uid = thumbnail_queue.new_uid()
+            stem = thumbnail_queue.candidate_file_stem(an_slug, uid, "REGULAR")
+            job_args = dict(args_dict)
+            job_args.update(
+                thumbnail_queue.material_job_settings(entry, use_selected_engine)
+            )
+            job_args["thumbnail_path"] = os.path.join(thumb_dir, stem)
+            if path_can_be_relative:
+                png_path = f"//{stem}.png"
+            else:
+                png_path = job_args["thumbnail_path"] + ".png"
+            thumbnail_queue.enqueue(
+                asset,
+                uid,
+                png_path,
+                job_args,
+                thumbnailer="MATERIAL",
+                label=thumbnail_queue.material_label(entry),
+            )
+        bkit.show_thumbnail_candidates = True
+        self.report({"INFO"}, f"Started {len(entries)} thumbnail render(s)")
         return {"FINISHED"}
 
     def invoke(self, context, event):
         wm = context.window_manager
-        return wm.invoke_props_dialog(self, width=400)
+        try:
+            return wm.invoke_props_dialog(self, width=500, confirm_text="Render")
+        except TypeError:  # confirm_text needs Blender 4.1+
+            return wm.invoke_props_dialog(self, width=500)
 
 
 class ReGenerateMaterialThumbnailOperator(bpy.types.Operator):

@@ -61,7 +61,8 @@ THUMBNAIL_TYPES = (
 # Icon of each thumbnail type, shared by every thumbnail UI.
 TYPE_ICONS = {"REGULAR": "SHADING_RENDERED", "WIREFRAME": "SHADING_WIRE"}
 
-# Pending jobs, oldest first. A job is a dict with "uid", "object_name", "args".
+# Pending jobs, oldest first. A job is a dict with "uid", "owner" (see
+# owner_key), "thumbnailer" ("MODEL" or "MATERIAL") and "args".
 _pending: list[dict[str, Any]] = []
 # The job that is rendering right now, with its subprocess under "proc".
 _running: Optional[dict[str, Any]] = None
@@ -79,7 +80,7 @@ class BlenderKitThumbnailCandidate(PropertyGroup):
     )
     filepath: StringProperty(  # type: ignore[valid-type]
         name="File",
-        description="Path of the rendered .jpg, relative to the .blend when possible",
+        description="Path of the rendered image, relative to the .blend when possible",
         subtype="NONE",
         default="",
     )
@@ -142,9 +143,131 @@ class BlenderKitThumbnailQueueEntry(PropertyGroup):
     )
 
 
+class BlenderKitMaterialQueueEntry(PropertyGroup):
+    """One set of material render settings in the material render queue."""
+
+    thumbnail_generator_type: autothumb.thumbnail_generator_type_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_scale: autothumb.thumbnail_scale_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_background: autothumb.thumbnail_background_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_background_lightness: autothumb.thumbnail_background_lightness_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_samples: autothumb.thumbnail_samples_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_resolution: autothumb.thumbnail_resolution_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_denoising: autothumb.thumbnail_denoising_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    adaptive_subdivision: autothumb.adaptive_subdivision_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+    thumbnail_render_engine: autothumb.thumbnail_render_engine_prop(  # type: ignore[valid-type]
+        update=autothumb.save_thumbnail_settings
+    )
+
+
+# Preview object styles of material thumbnails, as (key, name, description).
+MATERIAL_STYLES = autothumb.thumbnail_generator_types
+
+# Settings attribute of each render queue.
+QUEUE_ATTRS = {"MODEL": "render_queue", "MATERIAL": "material_render_queue"}
+QUEUE_KINDS = (
+    ("MODEL", "Model", "Render queue of model and printable thumbnails"),
+    ("MATERIAL", "Material", "Render queue of material thumbnails"),
+)
+
+
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
+
+
+def fill_material_queue_entry(
+    entry: Any, settings: Any, style: Optional[str] = None
+) -> None:
+    """Copy the current material dialog settings into a queue entry.
+
+    Args:
+        entry: The BlenderKitMaterialQueueEntry to fill.
+        settings: The global BlenderKitThumbnailSettings.
+        style: Preview object style to use instead of the one in settings.
+            Optional.
+    """
+    for name in utils.MATERIAL_QUEUE_ENTRY_FIELDS:
+        value = getattr(settings, name)
+        if name == "thumbnail_generator_type" and style is not None:
+            value = style
+        try:
+            setattr(entry, name, value)
+        except (TypeError, ValueError) as e:
+            bk_logger.warning("Could not copy %s to the render queue: %s", name, e)
+
+
+def material_label(entry: Any) -> str:
+    """Return a short description of material render settings.
+
+    Args:
+        entry: A BlenderKitMaterialQueueEntry or settings group.
+
+    Returns:
+        A label such as "Ball · 1 m · bg 0.7".
+    """
+    styles = {key: name for key, name, _ in MATERIAL_STYLES}
+    style = styles.get(entry.thumbnail_generator_type, entry.thumbnail_generator_type)
+    label = f"{style} · {entry.thumbnail_scale:g} m"
+    if entry.thumbnail_background:
+        label += f" · bg {entry.thumbnail_background_lightness:.1f}"
+    return label
+
+
+def material_queue_entry_label(entry: Any) -> str:
+    """Return a one line description of a material queue entry.
+
+    Args:
+        entry: A BlenderKitMaterialQueueEntry or settings group.
+
+    Returns:
+        A label such as "Ball · 1 m · 100 samples · 1024 px".
+    """
+    return (
+        f"{material_label(entry)} · {entry.thumbnail_samples} samples"
+        f" · {entry.thumbnail_resolution} px"
+    )
+
+
+def material_job_settings(entry: Any, use_selected_engine: bool) -> dict[str, Any]:
+    """Return the render settings of one material entry as thumbnailer arguments.
+
+    Args:
+        entry: A BlenderKitMaterialQueueEntry or settings group.
+        use_selected_engine: Use the entry's render engine. When False the
+            render always uses Cycles.
+
+    Returns:
+        A dict with the keys the background material thumbnailer reads.
+    """
+    return {
+        "thumbnail_render_engine": (
+            entry.thumbnail_render_engine if use_selected_engine else "CYCLES"
+        ),
+        "thumbnail_type": entry.thumbnail_generator_type,
+        "thumbnail_scale": entry.thumbnail_scale,
+        "thumbnail_background": entry.thumbnail_background,
+        "thumbnail_background_lightness": entry.thumbnail_background_lightness,
+        "thumbnail_resolution": entry.thumbnail_resolution,
+        "thumbnail_samples": entry.thumbnail_samples,
+        "thumbnail_denoising": entry.thumbnail_denoising,
+        "adaptive_subdivision": entry.adaptive_subdivision,
+    }
 
 
 def fill_queue_entry(
@@ -337,17 +460,39 @@ def display_state(candidate: "BlenderKitThumbnailCandidate") -> str:
     return candidate.state
 
 
-def queue_counts(object_name: str) -> tuple[int, int]:
+def owner_key(asset: Any) -> str:
+    """Return the key that ties queue jobs to their asset.
+
+    Objects and materials live in separate collections and can share a
+    name, so the key includes the collection.
+
+    Args:
+        asset: The asset's root object or its material.
+
+    Returns:
+        A key such as "objects:Chair" or "materials:Oak".
+    """
+    collection = "materials" if isinstance(asset, bpy.types.Material) else "objects"
+    return f"{collection}:{asset.name}"
+
+
+def _owner_from_key(key: str) -> Any:
+    collection, _, name = key.partition(":")
+    return getattr(bpy.data, collection).get(name)
+
+
+def queue_counts(asset: Any) -> tuple[int, int]:
     """Return how many jobs of one asset are rendering and waiting.
 
     Args:
-        object_name: Name of the asset's root object.
+        asset: The asset's root object or its material.
 
     Returns:
         A (rendering, waiting) tuple.
     """
-    rendering = int(_running is not None and _running["object_name"] == object_name)
-    waiting = sum(1 for job in _pending if job["object_name"] == object_name)
+    key = owner_key(asset)
+    rendering = int(_running is not None and _running["owner"] == key)
+    waiting = sum(1 for job in _pending if job["owner"] == key)
     return rendering, waiting
 
 
@@ -395,16 +540,16 @@ def is_active_thumbnail(props: Any, candidate: "BlenderKitThumbnailCandidate") -
     return _abspath(current) == _abspath(candidate.filepath)
 
 
-def running_kind(object_name: str) -> Optional[str]:
+def running_kind(asset: Any) -> Optional[str]:
     """Return the type of the render running for an asset.
 
     Args:
-        object_name: Name of the asset's root object.
+        asset: The asset's root object or its material.
 
     Returns:
         "REGULAR" or "WIREFRAME", or None when nothing renders for the asset.
     """
-    if _running is None or _running["object_name"] != object_name:
+    if _running is None or _running["owner"] != owner_key(asset):
         return None
     return args_kind(_running["args"])
 
@@ -415,15 +560,23 @@ def running_kind(object_name: str) -> Optional[str]:
 
 
 def enqueue(
-    asset: bpy.types.Object, uid: str, filepath: str, args: dict[str, Any]
+    asset: Any,
+    uid: str,
+    filepath: str,
+    args: dict[str, Any],
+    thumbnailer: str = "MODEL",
+    label: str = "",
 ) -> "BlenderKitThumbnailCandidate":
     """Add a candidate to the asset and a render job to the queue.
 
     Args:
-        asset: The asset's root object.
+        asset: The asset's root object, or its material.
         uid: Unique ID for the new candidate.
-        filepath: Path the render will be saved to, ending in ".jpg".
-        args: Arguments for autothumb.start_model_thumbnailer.
+        filepath: Path the render will be saved to, with its extension.
+        args: Arguments for the background thumbnailer.
+        thumbnailer: "MODEL" or "MATERIAL": which thumbnailer renders the job.
+        label: Description shown for the candidate. Built from the model
+            arguments when empty.
 
     Returns:
         The new BlenderKitThumbnailCandidate.
@@ -441,42 +594,47 @@ def enqueue(
     candidate.thumbnail_samples = args.get("thumbnail_samples", 0)
     candidate.thumbnail_resolution = args.get("thumbnail_resolution", "")
     candidate.kind = args_kind(args)
-    candidate.name = candidate_label(
+    candidate.name = label or candidate_label(
         candidate.thumbnail_angle,
         candidate.thumbnail_snap_to,
         candidate.thumbnail_background_lightness,
         candidate.kind,
     )
 
-    _pending.append({"uid": uid, "object_name": asset.name, "args": args})
+    _pending.append(
+        {
+            "uid": uid,
+            "owner": owner_key(asset),
+            "thumbnailer": thumbnailer,
+            "args": args,
+        }
+    )
     if not bpy.app.timers.is_registered(_tick):
         bpy.app.timers.register(_tick, first_interval=0.1)
     return candidate
 
 
-def cancel_asset_jobs(object_name: str) -> int:
+def cancel_asset_jobs(asset: Any) -> int:
     """Stop all queued and rendering jobs of one asset.
 
     Queued candidates are removed. The running render is terminated, and the
     next queue tick marks its candidate as failed.
 
     Args:
-        object_name: Name of the asset's root object.
+        asset: The asset's root object or its material.
 
     Returns:
         The number of jobs that were cancelled.
     """
-    cancelled = [job for job in _pending if job["object_name"] == object_name]
+    key = owner_key(asset)
+    cancelled = [job for job in _pending if job["owner"] == key]
     for job in cancelled:
         _pending.remove(job)
-    asset = bpy.data.objects.get(object_name)
-    if asset is not None:
-        for job in cancelled:
-            index = _candidate_index(asset.blenderkit, job["uid"])
-            if index >= 0:
-                asset.blenderkit.thumbnail_candidates.remove(index)
+        index = _candidate_index(asset.blenderkit, job["uid"])
+        if index >= 0:
+            asset.blenderkit.thumbnail_candidates.remove(index)
     count = len(cancelled)
-    if _running is not None and _running["object_name"] == object_name:
+    if _running is not None and _running["owner"] == key:
         _terminate(_running)
         count += 1
     return count
@@ -514,16 +672,19 @@ def _start(job: dict[str, Any]) -> bool:
         True when a render process is now running for the job.
     """
     global _running
-    asset = bpy.data.objects.get(job["object_name"])
+    asset = _owner_from_key(job["owner"])
     if asset is None:
         return False
     candidate = find_candidate(asset.blenderkit, job["uid"])
     if candidate is None:  # deleted by the user while waiting
         return False
+    starter = (
+        autothumb.start_material_thumbnailer
+        if job.get("thumbnailer") == "MATERIAL"
+        else autothumb.start_model_thumbnailer
+    )
     try:
-        proc = autothumb.start_model_thumbnailer(
-            json_args=job["args"], props=asset.blenderkit
-        )
+        proc = starter(json_args=job["args"], props=asset.blenderkit)
     except Exception:
         bk_logger.exception("Thumbnail render could not start")
         proc = None
@@ -542,15 +703,15 @@ def _finish(job: dict[str, Any]) -> None:
     Args:
         job: The finished job.
     """
-    asset = bpy.data.objects.get(job["object_name"])
+    asset = _owner_from_key(job["owner"])
     if asset is None:
         return
     props = asset.blenderkit
     candidate = find_candidate(props, job["uid"])
     if candidate is None:
         return
-    jpg = _abspath(candidate.filepath)
-    ok = job["proc"].returncode == 0 and os.path.isfile(jpg)
+    image = _abspath(candidate.filepath)
+    ok = job["proc"].returncode == 0 and os.path.isfile(image)
     candidate.state = "DONE" if ok else "FAILED"
     if not ok:
         return
@@ -670,11 +831,20 @@ def _drop_preview(uid: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _active_asset_props(context):
-    from . import utils
+def _active_asset_props(context: bpy.types.Context) -> tuple[Any, Any]:
+    """Return the asset being uploaded and its upload properties.
 
-    asset = utils.get_active_model()
-    return (asset, asset.blenderkit) if asset is not None else (None, None)
+    Args:
+        context: The operator's context.
+
+    Returns:
+        (asset, props): the root object for models and printables, or the
+        active material for materials; (None, None) when there is none.
+    """
+    asset = utils.get_active_asset()
+    if asset is None or not hasattr(asset, "blenderkit"):
+        return None, None
+    return asset, asset.blenderkit
 
 
 # Size of the enlarged preview. Previews are generated at 256 px, so much
@@ -932,7 +1102,7 @@ class BLENDERKIT_OT_cancel_thumbnail_queue(bpy.types.Operator):
         asset, _ = _active_asset_props(context)
         if asset is None:
             return {"CANCELLED"}
-        count = cancel_asset_jobs(asset.name)
+        count = cancel_asset_jobs(asset)
         self.report({"INFO"}, f"Cancelled {count} thumbnail render(s)")
         return {"FINISHED"}
 
@@ -977,9 +1147,18 @@ class BLENDERKIT_OT_thumbnail_queue_add(bpy.types.Operator):
     bl_label = "Add to Queue"
     bl_options = {"REGISTER", "INTERNAL"}
 
+    queue: EnumProperty(  # type: ignore[valid-type]
+        name="Queue", items=QUEUE_KINDS, default="MODEL", options={"SKIP_SAVE"}
+    )
     all_angles: bpy.props.BoolProperty(  # type: ignore[valid-type]
         name="All Angles",
         description="Add one entry for every camera angle",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    all_styles: bpy.props.BoolProperty(  # type: ignore[valid-type]
+        name="All Styles",
+        description="Add one entry for every material preview object",
         default=False,
         options={"SKIP_SAVE"},
     )
@@ -992,6 +1171,17 @@ class BLENDERKIT_OT_thumbnail_queue_add(bpy.types.Operator):
 
     def execute(self, context):
         settings = autothumb.get_thumbnail_settings()
+        if self.queue == "MATERIAL":
+            styles = (
+                [key for key, _, _ in MATERIAL_STYLES] if self.all_styles else [None]
+            )
+            for style in styles:
+                fill_material_queue_entry(
+                    settings.material_render_queue.add(), settings, style
+                )
+            _save_settings(context)
+            _redraw_popup(context)
+            return {"FINISHED"}
         angles = (
             [key for key, _, _ in autothumb.thumbnail_angles]
             if self.all_angles
@@ -1013,13 +1203,17 @@ class BLENDERKIT_OT_thumbnail_queue_remove(bpy.types.Operator):
     bl_label = "Remove from Queue"
     bl_options = {"REGISTER", "INTERNAL"}
 
+    queue: EnumProperty(  # type: ignore[valid-type]
+        name="Queue", items=QUEUE_KINDS, default="MODEL", options={"SKIP_SAVE"}
+    )
     index: IntProperty(default=-1, options={"SKIP_SAVE"})  # type: ignore[valid-type]
 
     def execute(self, context):
         settings = autothumb.get_thumbnail_settings()
-        if not 0 <= self.index < len(settings.render_queue):
+        queue = getattr(settings, QUEUE_ATTRS[self.queue])
+        if not 0 <= self.index < len(queue):
             return {"CANCELLED"}
-        settings.render_queue.remove(self.index)
+        queue.remove(self.index)
         _save_settings(context)
         _redraw_popup(context)
         return {"FINISHED"}
@@ -1032,8 +1226,13 @@ class BLENDERKIT_OT_thumbnail_queue_clear(bpy.types.Operator):
     bl_label = "Clear Queue"
     bl_options = {"REGISTER", "INTERNAL"}
 
+    queue: EnumProperty(  # type: ignore[valid-type]
+        name="Queue", items=QUEUE_KINDS, default="MODEL", options={"SKIP_SAVE"}
+    )
+
     def execute(self, context):
-        autothumb.get_thumbnail_settings().render_queue.clear()
+        settings = autothumb.get_thumbnail_settings()
+        getattr(settings, QUEUE_ATTRS[self.queue]).clear()
         _save_settings(context)
         _redraw_popup(context)
         return {"FINISHED"}

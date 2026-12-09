@@ -872,22 +872,20 @@ def _draw_thumbnail_slot(
         utils.label_multiline(layout, text=state, width=150 if show_title else -1)
 
 
-def draw_thumbnail_queue_status(
-    layout: UILayout, ob: bpy.types.Object, props: Any
-) -> None:
+def draw_thumbnail_queue_status(layout: UILayout, asset: Any, props: Any) -> None:
     """Draw the render queue progress of an asset with a cancel button.
 
     Args:
         layout: Layout to draw into.
-        ob: The asset's root object.
+        asset: The asset's root object, or its material.
         props: The asset's upload properties.
     """
-    rendering, waiting = thumbnail_queue.queue_counts(ob.name)
+    rendering, waiting = thumbnail_queue.queue_counts(asset)
     if not rendering and not waiting:
         return
     row = layout.row(align=True)
     if rendering:
-        if thumbnail_queue.running_kind(ob.name) == "WIREFRAME":
+        if thumbnail_queue.running_kind(asset) == "WIREFRAME":
             state = props.wire_thumbnail_generating_state or "Rendering wireframe"
         else:
             state = props.thumbnail_generating_state or "Rendering"
@@ -972,21 +970,22 @@ def draw_thumbnail_candidates(layout: UILayout, props: Any) -> None:
         remove.uid = candidate.uid
 
 
-def draw_thumbnails_section(layout: UILayout, ob: bpy.types.Object, props: Any) -> None:
-    """Draw everything about model thumbnails in one box.
+def draw_thumbnails_section(layout: UILayout, asset: Any, props: Any) -> None:
+    """Draw everything about model or material thumbnails in one box.
 
-    Slots (preview and path for the regular and, with experimental features,
-    the wireframe thumbnail) side by side, then one generate button, the
-    render queue status and the gallery of rendered thumbnails.
+    Slots (preview and path for the regular and, for models with experimental
+    features, the wireframe thumbnail) side by side, then one generate button,
+    the render queue status and the gallery of rendered thumbnails.
 
     Args:
         layout: Panel layout.
-        ob: The asset's root object.
+        asset: The asset's root object, or its material.
         props: The asset's upload properties.
     """
-    # Wireframe thumbnails are experimental; they are optional and only
-    # uploaded when a valid image is in their slot.
-    wire_enabled = utils.experimental_enabled()
+    is_material = isinstance(asset, bpy.types.Material)
+    # Wireframe thumbnails are experimental and only exist for models; they
+    # are optional and only uploaded when a valid image is in their slot.
+    wire_enabled = not is_material and utils.experimental_enabled()
     box = layout.box()
     draw_section_header(box, "Thumbnails", "IMAGE_DATA")
 
@@ -1005,11 +1004,15 @@ def draw_thumbnails_section(layout: UILayout, ob: bpy.types.Object, props: Any) 
         row.scale_y = 1.3
         row.operator_context = "INVOKE_DEFAULT"
         row.operator(
-            "object.blenderkit_generate_thumbnail",
+            (
+                "object.blenderkit_generate_material_thumbnail"
+                if is_material
+                else "object.blenderkit_generate_thumbnail"
+            ),
             text="Generate thumbnails...",
             icon="RENDER_STILL",
         )
-    draw_thumbnail_queue_status(box, ob, props)
+    draw_thumbnail_queue_status(box, asset, props)
     draw_thumbnail_candidates(box, props)
 
 
@@ -1804,35 +1807,7 @@ def draw_panel_material_upload(self, context):
 
     draw_upload_common(layout, props, "MATERIAL", context)
 
-    # THUMBNAIL
-    row = layout.column()
-    if props.is_generating_thumbnail:
-        row.enabled = False
-
-    draw_thumbnail_upload_panel(row, props)
-
-    prop_needed(row, props, "thumbnail", props.has_thumbnail, False)
-
-    # Thumbnail generation relies on the background thumbnailer which requires
-    # Blender 4.2+, so only expose the button on supported versions.
-    if bpy.context.scene.render.engine in ACCEPTABLE_ENGINES and bpy.app.version >= (
-        4,
-        2,
-        0,
-    ):
-        layout.operator(
-            "object.blenderkit_generate_material_thumbnail",
-            text="Render thumbnail",
-            icon="EXPORT",
-        )
-    if props.is_generating_thumbnail:
-        row = layout.row(align=True)
-        row.label(text=props.thumbnail_generating_state, icon="RENDER_STILL")
-        op = row.operator("object.kill_bg_process", text="", icon="CANCEL")
-        op.process_source = "MATERIAL"
-        op.process_type = "THUMBNAILER"
-    elif props.thumbnail_generating_state != "":
-        utils.label_multiline(layout, text=props.thumbnail_generating_state)
+    draw_thumbnails_section(layout, mat, props)
 
     layout.prop(props, "style")
 

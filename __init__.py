@@ -453,6 +453,9 @@ class BlenderKitThumbnailSettings(PropertyGroup):
 
     # Settings waiting to be rendered by the thumbnail generator dialog.
     render_queue: CollectionProperty(type=thumbnail_queue.BlenderKitThumbnailQueueEntry)
+    material_render_queue: CollectionProperty(
+        type=thumbnail_queue.BlenderKitMaterialQueueEntry
+    )
 
 
 class BlenderKitUIProps(PropertyGroup):
@@ -1284,6 +1287,16 @@ class BlenderKitMaterialUploadProps(PropertyGroup, BlenderKitCommonUploadProps):
         description="True when background process is running",
         default=False,
         update=autothumb.update_upload_material_preview,
+    )
+
+    # Rendered thumbnails the author can choose from (see thumbnail_queue.py).
+    thumbnail_candidates: CollectionProperty(
+        type=thumbnail_queue.BlenderKitThumbnailCandidate
+    )
+    show_thumbnail_candidates: BoolProperty(
+        name="Show Rendered Thumbnails",
+        description="Show the thumbnails rendered for this asset",
+        default=True,
     )
 
 
@@ -2976,6 +2989,7 @@ def register():
     global_vars.VERSION = VERSION
     # Must be registered before the preferences class, which references it via PointerProperty.
     bpy.utils.register_class(thumbnail_queue.BlenderKitThumbnailQueueEntry)
+    bpy.utils.register_class(thumbnail_queue.BlenderKitMaterialQueueEntry)
     bpy.utils.register_class(BlenderKitThumbnailSettings)
     bpy.utils.register_class(BlenderKitAddonPreferences)
 
@@ -3164,6 +3178,7 @@ def unregister():
 
     bpy.utils.unregister_class(BlenderKitAddonPreferences)
     bpy.utils.unregister_class(BlenderKitThumbnailSettings)
+    bpy.utils.unregister_class(thumbnail_queue.BlenderKitMaterialQueueEntry)
     bpy.utils.unregister_class(thumbnail_queue.BlenderKitThumbnailQueueEntry)
 
     bpy.app.handlers.load_post.remove(scene_load)

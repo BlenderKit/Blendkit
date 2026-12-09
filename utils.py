@@ -136,6 +136,26 @@ THUMBNAIL_QUEUE_ENTRY_FIELDS = (
 )
 
 
+# Fields of one material render queue entry (BlenderKitMaterialQueueEntry).
+MATERIAL_QUEUE_ENTRY_FIELDS = (
+    "thumbnail_generator_type",
+    "thumbnail_scale",
+    "thumbnail_background",
+    "thumbnail_background_lightness",
+    "thumbnail_samples",
+    "thumbnail_resolution",
+    "thumbnail_denoising",
+    "adaptive_subdivision",
+    "thumbnail_render_engine",
+)
+
+# Render queues of BlenderKitThumbnailSettings and the fields of their entries.
+THUMBNAIL_QUEUES = {
+    "render_queue": THUMBNAIL_QUEUE_ENTRY_FIELDS,
+    "material_render_queue": MATERIAL_QUEUE_ENTRY_FIELDS,
+}
+
+
 def _fields_to_dict(group, fields) -> dict:
     out = {}
     for name in fields:
@@ -166,11 +186,10 @@ def thumbnail_settings_to_dict(settings) -> dict:
     if settings is None:
         return {}
     out = _fields_to_dict(settings, THUMBNAIL_SETTINGS_FIELDS)
-    queue = getattr(settings, "render_queue", None)
-    if queue is not None:
-        out["render_queue"] = [
-            _fields_to_dict(entry, THUMBNAIL_QUEUE_ENTRY_FIELDS) for entry in queue
-        ]
+    for attr, fields in THUMBNAIL_QUEUES.items():
+        queue = getattr(settings, attr, None)
+        if queue is not None:
+            out[attr] = [_fields_to_dict(entry, fields) for entry in queue]
     return out
 
 
@@ -183,17 +202,19 @@ def apply_thumbnail_settings_from_dict(settings, data: dict) -> None:
     """
     if settings is None or not isinstance(data, dict):
         return
-    # Read the saved queue first: setting a field below saves the preferences,
-    # which would otherwise overwrite the saved queue with an empty one.
-    saved_queue = data.get("render_queue")
+    # Read the saved queues first: setting a field below saves the preferences,
+    # which would otherwise overwrite the saved queues with empty ones.
+    saved_queues = {attr: data.get(attr) for attr in THUMBNAIL_QUEUES}
     _apply_fields(settings, THUMBNAIL_SETTINGS_FIELDS, data)
-    queue = getattr(settings, "render_queue", None)
-    if queue is None or not isinstance(saved_queue, list):
-        return
-    queue.clear()
-    for item in saved_queue:
-        if isinstance(item, dict):
-            _apply_fields(queue.add(), THUMBNAIL_QUEUE_ENTRY_FIELDS, item)
+    for attr, fields in THUMBNAIL_QUEUES.items():
+        queue = getattr(settings, attr, None)
+        saved = saved_queues[attr]
+        if queue is None or not isinstance(saved, list):
+            continue
+        queue.clear()
+        for item in saved:
+            if isinstance(item, dict):
+                _apply_fields(queue.add(), fields, item)
 
 
 from . import (

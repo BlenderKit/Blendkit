@@ -128,7 +128,7 @@ class TestThumbnailQueue(unittest.TestCase):
         self.assertEqual(candidate.state, "QUEUED")
         self.assertEqual(candidate.thumbnail_angle, "ANGLE_1")
         self.assertTrue(thumbnail_queue.is_job_active(uid))
-        self.assertEqual(thumbnail_queue.queue_counts(self.ob.name), (0, 1))
+        self.assertEqual(thumbnail_queue.queue_counts(self.ob), (0, 1))
 
     def test_renders_one_job_at_a_time(self):
         first, _, _ = self._enqueue("ANGLE_1")
@@ -137,7 +137,7 @@ class TestThumbnailQueue(unittest.TestCase):
         self.assertEqual(len(self.procs), 1)
         self.assertEqual(self._candidate(first).state, "RENDERING")
         self.assertEqual(self._candidate(second).state, "QUEUED")
-        self.assertEqual(thumbnail_queue.queue_counts(self.ob.name), (1, 1))
+        self.assertEqual(thumbnail_queue.queue_counts(self.ob), (1, 1))
 
         self._finish_running()
         self.assertEqual(self._candidate(first).state, "DONE")
@@ -172,7 +172,7 @@ class TestThumbnailQueue(unittest.TestCase):
         running, _, _ = self._enqueue()
         waiting, _, _ = self._enqueue()
         thumbnail_queue._tick()
-        cancelled = thumbnail_queue.cancel_asset_jobs(self.ob.name)
+        cancelled = thumbnail_queue.cancel_asset_jobs(self.ob)
         self.assertEqual(cancelled, 2)
         self.assertIsNone(self._candidate(waiting))
         self.assertTrue(self.procs[0].terminated)
@@ -259,13 +259,13 @@ class TestThumbnailQueue(unittest.TestCase):
         self.assertTrue(wire.name.startswith("Wire"))
         thumbnail_queue._tick()
         self._finish_running()
-        self.assertEqual(thumbnail_queue.running_kind(self.ob.name), "WIREFRAME")
+        self.assertEqual(thumbnail_queue.running_kind(self.ob), "WIREFRAME")
         self._finish_running()
         props = self.ob.blenderkit
         self.assertEqual(props.thumbnail, regular_jpg)
         self.assertEqual(props.wire_thumbnail, wire_jpg)
         self.assertTrue(thumbnail_queue.is_active_thumbnail(props, wire))
-        self.assertIsNone(thumbnail_queue.running_kind(self.ob.name))
+        self.assertIsNone(thumbnail_queue.running_kind(self.ob))
 
     def test_use_wireframe_candidate_sets_wire_thumbnail(self):
         self._enqueue(wire=True)
@@ -422,7 +422,7 @@ class TestRenderQueueSettings(unittest.TestCase):
         self.assertEqual(result, {"FINISHED"})
         angles = [c.thumbnail_angle for c in ob.blenderkit.thumbnail_candidates]
         self.assertEqual(angles, ["FRONT", "SIDE"])
-        self.assertEqual(thumbnail_queue.queue_counts(ob.name), (0, 2))
+        self.assertEqual(thumbnail_queue.queue_counts(ob), (0, 2))
 
     def test_dialog_lists_queue_entries_with_remove_buttons(self):
         bpy.ops.object.blenderkit_thumbnail_queue_add(all_angles=True)
@@ -542,6 +542,174 @@ class TestThumbnailsSection(unittest.TestCase):
         ]
         self.assertIn("thumbnail_type", props)
         self.assertIn("thumbnail_background_lightness", props)
+
+
+class TestMaterialThumbnailQueue(unittest.TestCase):
+    """The render queue and picker for material uploads."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.settings = thumbnail_queue.autothumb.get_thumbnail_settings()
+        self.saved = utils.thumbnail_settings_to_dict(self.settings)
+        self.settings.material_render_queue.clear()
+        self.addCleanup(
+            utils.apply_thumbnail_settings_from_dict, self.settings, self.saved
+        )
+        self.mat = bpy.data.materials.new("bk_material_queue_test")
+        mesh = bpy.data.meshes.new("bk_material_queue_test")
+        mesh.materials.append(self.mat)
+        self.ob = bpy.data.objects.new("bk_material_queue_test", mesh)
+        bpy.context.scene.collection.objects.link(self.ob)
+        bpy.context.view_layer.objects.active = self.ob
+        self.addCleanup(self._cleanup)
+        self.started = []
+        for name in ("start_model_thumbnailer", "start_material_thumbnailer"):
+            starter = patch.object(
+                thumbnail_queue.autothumb,
+                name,
+                side_effect=lambda name=name, **kwargs: self._fake_start(
+                    name, **kwargs
+                ),
+            )
+            starter.start()
+            self.addCleanup(starter.stop)
+
+    def _fake_start(self, name, json_args=None, props=None, **_kwargs):
+        proc = _FakeProc()
+        self.started.append((name, json_args, proc))
+        return proc
+
+    def _cleanup(self):
+        if bpy.app.timers.is_registered(thumbnail_queue._tick):
+            bpy.app.timers.unregister(thumbnail_queue._tick)
+        thumbnail_queue._pending.clear()
+        thumbnail_queue._running = None
+        mesh = self.ob.data
+        bpy.data.objects.remove(self.ob)
+        bpy.data.meshes.remove(mesh)
+        bpy.data.materials.remove(self.mat)
+
+    def _enqueue(self):
+        uid = thumbnail_queue.new_uid()
+        png = os.path.join(self.tmp, f"mat_{uid}.png")
+        args = {"thumbnail_path": png[:-4], "thumbnail_type": "BALL"}
+        thumbnail_queue.enqueue(
+            self.mat, uid, png, args, thumbnailer="MATERIAL", label="Ball · 1 m"
+        )
+        return uid, png
+
+    def test_material_and_object_of_same_name_have_separate_queues(self):
+        self.mat.name = self.ob.name
+        self.assertNotEqual(
+            thumbnail_queue.owner_key(self.mat), thumbnail_queue.owner_key(self.ob)
+        )
+        self._enqueue()
+        self.assertEqual(thumbnail_queue.queue_counts(self.mat), (0, 1))
+        self.assertEqual(thumbnail_queue.queue_counts(self.ob), (0, 0))
+
+    def test_material_job_uses_material_thumbnailer_and_fills_slot(self):
+        uid, png = self._enqueue()
+        thumbnail_queue._tick()
+        self.assertEqual(self.started[0][0], "start_material_thumbnailer")
+        with open(png, "wb") as f:
+            f.write(b"png")
+        thumbnail_queue._running["proc"].returncode = 0
+        thumbnail_queue._tick()
+        candidate = thumbnail_queue.find_candidate(self.mat.blenderkit, uid)
+        self.assertEqual(candidate.state, "DONE")
+        self.assertEqual(candidate.name, "Ball · 1 m")
+        self.assertEqual(self.mat.blenderkit.thumbnail, png)
+
+    def test_cancel_material_jobs(self):
+        self._enqueue()
+        self._enqueue()
+        self.assertEqual(thumbnail_queue.cancel_asset_jobs(self.mat), 2)
+        self.assertEqual(len(self.mat.blenderkit.thumbnail_candidates), 0)
+
+    def test_add_remove_clear_material_entries(self):
+        self.settings.thumbnail_generator_type = "CLOTH"
+        bpy.ops.object.blenderkit_thumbnail_queue_add(queue="MATERIAL")
+        queue = self.settings.material_render_queue
+        self.assertEqual(queue[0].thumbnail_generator_type, "CLOTH")
+        bpy.ops.object.blenderkit_thumbnail_queue_add(queue="MATERIAL", all_styles=True)
+        styles = [key for key, _, _ in thumbnail_queue.MATERIAL_STYLES]
+        self.assertEqual(len(queue), 1 + len(styles))
+        bpy.ops.object.blenderkit_thumbnail_queue_remove(queue="MATERIAL", index=0)
+        self.assertEqual(queue[0].thumbnail_generator_type, styles[0])
+        self.assertEqual(len(self.settings.render_queue), len(self.saved_model()))
+        bpy.ops.object.blenderkit_thumbnail_queue_clear(queue="MATERIAL")
+        self.assertEqual(len(queue), 0)
+
+    def saved_model(self):
+        return self.saved.get("render_queue", [])
+
+    def test_material_queue_survives_saving_and_loading_preferences(self):
+        self.settings.thumbnail_scale = 2.5
+        bpy.ops.object.blenderkit_thumbnail_queue_add(queue="MATERIAL", all_styles=True)
+        data = utils.thumbnail_settings_to_dict(self.settings)
+        self.assertEqual(
+            len(data["material_render_queue"]), len(thumbnail_queue.MATERIAL_STYLES)
+        )
+        self.settings.material_render_queue.clear()
+        utils.apply_thumbnail_settings_from_dict(self.settings, data)
+        queue = self.settings.material_render_queue
+        self.assertEqual(len(queue), len(thumbnail_queue.MATERIAL_STYLES))
+        self.assertAlmostEqual(queue[0].thumbnail_scale, 2.5)
+
+    def test_material_job_settings_and_label(self):
+        self.settings.thumbnail_generator_type = "FLUID"
+        self.settings.thumbnail_background = True
+        self.settings.thumbnail_background_lightness = 0.3
+        args = thumbnail_queue.material_job_settings(
+            self.settings, use_selected_engine=False
+        )
+        self.assertEqual(args["thumbnail_type"], "FLUID")
+        self.assertEqual(args["thumbnail_render_engine"], "CYCLES")
+        label = thumbnail_queue.material_label(self.settings)
+        self.assertTrue(label.startswith("Fluid"))
+        self.assertIn("bg 0.3", label)
+
+    def test_render_starts_one_material_job_per_queue_entry(self):
+        self.settings.thumbnail_generator_type = "BALL"
+        bpy.ops.object.blenderkit_thumbnail_queue_add(queue="MATERIAL")
+        self.settings.thumbnail_generator_type = "CLOTH"
+        bpy.ops.object.blenderkit_thumbnail_queue_add(queue="MATERIAL")
+        with patch.object(bpy.app.timers, "register"):
+            result = bpy.ops.object.blenderkit_generate_material_thumbnail()
+        self.assertEqual(result, {"FINISHED"})
+        candidates = self.mat.blenderkit.thumbnail_candidates
+        self.assertEqual([c.name[:4] for c in candidates], ["Ball", "Clot"])
+        self.assertTrue(all(c.filepath.endswith(".png") for c in candidates))
+        jobs = list(thumbnail_queue._pending)
+        self.assertEqual([j["thumbnailer"] for j in jobs], ["MATERIAL"] * 2)
+        self.assertEqual([j["args"]["thumbnail_type"] for j in jobs], ["BALL", "CLOTH"])
+
+    def test_material_dialog_draws_settings_and_queue_sections(self):
+        op_cls = thumbnail_queue.autothumb.GenerateMaterialThumbnailOperator
+        fake = SimpleNamespace(layout=MagicMock())
+        fake.draw_render_queue = lambda *args: op_cls.draw_render_queue(fake, *args)
+        bpy.ops.object.blenderkit_thumbnail_queue_add(queue="MATERIAL")
+        with patch.object(utils, "get_active_asset", return_value=self.mat):
+            op_cls.draw(fake, bpy.context)
+        box = fake.layout.box.return_value
+        labels = [c.kwargs.get("text", "") for c in box.mock_calls if "label" in c[0]]
+        self.assertIn("Render settings", labels)
+        self.assertIn("Render queue (1)", labels)
+        self.assertTrue(any(t.startswith("1. ") for t in labels))
+
+    def test_material_panel_section_has_no_wireframe_slot(self):
+        layout = MagicMock()
+        with patch.object(utils, "experimental_enabled", return_value=True):
+            ui_panels.draw_thumbnails_section(layout, self.mat, self.mat.blenderkit)
+        calls = layout.box.return_value.mock_calls
+        labels = [c.kwargs.get("text", "") for c in calls if c[0].endswith("label")]
+        self.assertNotIn("Wireframe (optional)", labels)
+        operators = [c.args[0] for c in calls if c[0].endswith("operator") and c.args]
+        self.assertNotIn("object.blenderkit_generate_thumbnail", operators)
+        if bpy.app.version >= (4, 2, 0) and (
+            bpy.context.scene.render.engine in ui_panels.ACCEPTABLE_ENGINES
+        ):
+            self.assertIn("object.blenderkit_generate_material_thumbnail", operators)
 
 
 class TestThumbnailSlotPreview(unittest.TestCase):
