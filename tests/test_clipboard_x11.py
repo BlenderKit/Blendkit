@@ -40,15 +40,19 @@ class ClipboardX11TestBase(unittest.TestCase):
     def setUp(self):
         # Reset the module's lazily-cached state before every test so gating and
         # connection logic is exercised from a clean slate.
-        clipboard_x11._xlib = None
-        clipboard_x11._display = None
-        clipboard_x11._window = None
+        self._reset_state()
+        # Never load the real libXfixes: it would be handed fake display pointers.
+        clipboard_x11._xfixes = False
         self.addCleanup(self._reset_state)
 
     def _reset_state(self):
         clipboard_x11._xlib = None
+        clipboard_x11._xfixes = None
         clipboard_x11._display = None
         clipboard_x11._window = None
+        clipboard_x11._xfixes_notify_type = None
+        clipboard_x11._clipboard_changed = True
+        clipboard_x11._failed_owner = None
 
 
 class TestLoadXlibGating(ClipboardX11TestBase):
@@ -221,6 +225,8 @@ class TestGetClipboardText(ClipboardX11TestBase):
     def test_timeout_returns_none(self):
         lib = mock.MagicMock()
         lib.XConnectionNumber.return_value = 7
+        lib.XPending.return_value = 0
+        lib.XGetSelectionOwner.return_value = 5
         with (
             mock.patch.object(clipboard_x11, "_load_xlib", return_value=lib),
             mock.patch.object(clipboard_x11, "_ensure_connection", return_value=True),
@@ -246,7 +252,9 @@ class TestGetClipboardText(ClipboardX11TestBase):
         """Drive get_clipboard_text through one SelectionNotify event."""
         lib = mock.MagicMock()
         lib.XConnectionNumber.return_value = 7
-        lib.XPending.side_effect = [1, 0]
+        lib.XGetSelectionOwner.return_value = 5
+        # First XPending is the pre-read drain (empty), then the reply arrives.
+        lib.XPending.side_effect = [0, 1, 0]
         buffer = clipboard_x11._XEventBuffer()
 
         def fake_next_event(_display, _ref):
@@ -286,7 +294,8 @@ class TestGetClipboardText(ClipboardX11TestBase):
     def test_non_selection_event_then_timeout(self):
         lib = mock.MagicMock()
         lib.XConnectionNumber.return_value = 7
-        lib.XPending.side_effect = [1, 0, 0]
+        lib.XGetSelectionOwner.return_value = 5
+        lib.XPending.side_effect = [0, 1, 0, 0]
         buffer = clipboard_x11._XEventBuffer()
 
         def fake_next_event(_display, _ref):
@@ -307,6 +316,143 @@ class TestGetClipboardText(ClipboardX11TestBase):
             clipboard_x11._display = 1
             clipboard_x11._window = 1
             self.assertIsNone(clipboard_x11.get_clipboard_text(timeout=0.5))
+
+
+class TestChangeTracking(ClipboardX11TestBase):
+    """The owner is contacted at most once per clipboard change."""
+
+    NOTIFY = 87  # fake XFixesSelectionNotify event type
+
+    def _lib(self, pending_events=()):
+        """Fake libX11 whose queue holds ``pending_events`` (event types)."""
+        lib = mock.MagicMock()
+        queue = list(pending_events)
+        lib.XPending.side_effect = lambda _d: len(queue)
+
+        def next_event(_display, ref):
+            ref._obj.type = queue.pop(0)
+
+        lib.XNextEvent.side_effect = next_event
+        return lib, queue
+
+    def _call(self, lib, request):
+        with (
+            mock.patch.object(clipboard_x11, "_load_xlib", return_value=lib),
+            mock.patch.object(clipboard_x11, "_ensure_connection", return_value=True),
+            mock.patch.object(clipboard_x11, "_request_text", request),
+        ):
+            return clipboard_x11.get_clipboard_text()
+
+    def _xfixes_mode(self, changed):
+        clipboard_x11._display = 1
+        clipboard_x11._window = 1
+        clipboard_x11._xfixes_notify_type = self.NOTIFY
+        clipboard_x11._clipboard_changed = changed
+
+    def test_unchanged_clipboard_is_not_requested(self):
+        self._xfixes_mode(changed=False)
+        lib, _ = self._lib()
+        request = mock.MagicMock(return_value="x")
+        self.assertIsNone(self._call(lib, request))
+        request.assert_not_called()
+
+    def test_change_event_triggers_exactly_one_read(self):
+        self._xfixes_mode(changed=False)
+        lib, queue = self._lib([self.NOTIFY])
+        request = mock.MagicMock(return_value="asset_base_id:x")
+        self.assertEqual(self._call(lib, request), "asset_base_id:x")
+        self.assertIsNone(self._call(lib, request))
+        self.assertEqual(request.call_count, 1)
+        queue.append(self.NOTIFY)
+        self.assertEqual(self._call(lib, request), "asset_base_id:x")
+        self.assertEqual(request.call_count, 2)
+
+    def test_failed_read_is_not_retried_until_change(self):
+        self._xfixes_mode(changed=True)
+        lib, _ = self._lib()
+        request = mock.MagicMock(return_value=None)  # e.g. frozen owner timeout
+        for _ in range(5):
+            self.assertIsNone(self._call(lib, request))
+        self.assertEqual(request.call_count, 1)
+
+    def test_change_during_read_is_read_next_tick(self):
+        self._xfixes_mode(changed=True)
+        lib, _ = self._lib()
+
+        def request(_lib, _timeout):
+            clipboard_x11._clipboard_changed = True  # notify arrived mid-read
+            return "old"
+
+        request = mock.MagicMock(side_effect=request)
+        self._call(lib, request)
+        self._call(lib, request)
+        self.assertEqual(request.call_count, 2)
+
+    def test_unrelated_events_are_ignored(self):
+        self._xfixes_mode(changed=False)
+        lib, _ = self._lib([clipboard_x11._SELECTION_NOTIFY, self.NOTIFY + 1])
+        request = mock.MagicMock(return_value="x")
+        self.assertIsNone(self._call(lib, request))
+        request.assert_not_called()
+
+    def _fallback_lib(self, owners):
+        clipboard_x11._display = 1
+        clipboard_x11._window = 1
+        lib, _ = self._lib()
+        lib.XGetSelectionOwner.side_effect = owners
+        return lib
+
+    def test_fallback_skips_failed_owner_until_it_changes(self):
+        lib = self._fallback_lib([5, 5, 5, 6])
+        request = mock.MagicMock(side_effect=[None, "y"])
+        self.assertIsNone(self._call(lib, request))  # owner 5 fails
+        self.assertIsNone(self._call(lib, request))  # owner 5 skipped
+        self.assertIsNone(self._call(lib, request))  # owner 5 skipped
+        self.assertEqual(self._call(lib, request), "y")  # new owner 6 read
+        self.assertEqual(request.call_count, 2)
+
+    def test_fallback_without_owner_skips(self):
+        lib = self._fallback_lib([0])
+        request = mock.MagicMock(return_value="x")
+        self.assertIsNone(self._call(lib, request))
+        request.assert_not_called()
+
+    def test_fallback_keeps_reading_working_owner(self):
+        lib = self._fallback_lib([5, 5])
+        request = mock.MagicMock(return_value="x")
+        self.assertEqual(self._call(lib, request), "x")
+        self.assertEqual(self._call(lib, request), "x")
+        self.assertEqual(request.call_count, 2)
+
+
+class TestWatchClipboardChanges(ClipboardX11TestBase):
+    def test_without_xfixes_returns_none(self):
+        self.assertIsNone(clipboard_x11._watch_clipboard_changes(1, 2, 3))
+
+    def test_subscribes_and_returns_event_type(self):
+        xfixes = mock.MagicMock()
+
+        def query_extension(_display, event_base, _error_base):
+            event_base._obj.value = 80
+            return 1
+
+        xfixes.XFixesQueryExtension.side_effect = query_extension
+        xfixes.XFixesQueryVersion.return_value = 1
+        clipboard_x11._xfixes = xfixes
+        self.assertEqual(
+            clipboard_x11._watch_clipboard_changes(1, 2, 3),
+            80 + clipboard_x11._XFIXES_SELECTION_NOTIFY,
+        )
+        xfixes.XFixesSelectSelectionInput.assert_called_once_with(
+            1, 2, 3, clipboard_x11._XFIXES_SELECTION_MASK
+        )
+
+    def test_extension_missing_on_server_returns_none(self):
+        xfixes = mock.MagicMock()
+        xfixes.XFixesQueryExtension.return_value = 0
+        clipboard_x11._xfixes = xfixes
+        self.assertIsNone(clipboard_x11._watch_clipboard_changes(1, 2, 3))
+        xfixes.XFixesSelectSelectionInput.assert_not_called()
 
 
 if __name__ == "__main__":

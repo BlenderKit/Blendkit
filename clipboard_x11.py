@@ -31,6 +31,15 @@ used only on a genuine X11 session: ``is_available()`` returns ``False`` on
 non-Linux platforms and on Wayland sessions (where ``WAYLAND_DISPLAY`` is set,
 including XWayland shims that also set ``DISPLAY``), and callers should keep
 using ``window_manager.clipboard`` there.
+
+A read that cannot finish (owner frozen, or a large clipboard sent with the
+chunked INCR protocol) costs the full timeout, and the add-on polls the
+clipboard several times a second. To avoid paying that on every tick, the
+clipboard is read only once per change: the XFixes extension tells us whenever
+the CLIPBOARD owner changes, and between changes ``get_clipboard_text`` returns
+``None`` without contacting the owner at all. Without XFixes we fall back to
+asking the X server who owns the clipboard (answered by the server, so it never
+blocks) and skip owners whose last read failed until ownership moves on.
 """
 
 import ctypes
@@ -47,6 +56,14 @@ bk_logger = logging.getLogger(__name__)
 _SELECTION_NOTIFY = 31
 _ANY_PROPERTY_TYPE = 0
 _CURRENT_TIME = 0
+
+# XFixes constants (X11/extensions/Xfixes.h)
+_XFIXES_SELECTION_NOTIFY = 0  # added to the extension's event base
+_XFIXES_SELECTION_MASK = (
+    (1 << 0)  # XFixesSetSelectionOwnerNotifyMask
+    | (1 << 1)  # XFixesSelectionWindowDestroyNotifyMask
+    | (1 << 2)  # XFixesSelectionClientCloseNotifyMask
+)
 
 _Atom = ctypes.c_ulong
 _Window = ctypes.c_ulong
@@ -158,12 +175,57 @@ def _load_xlib():
             ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
         ]
         lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XGetSelectionOwner.restype = _Window
+        lib.XGetSelectionOwner.argtypes = [ctypes.c_void_p, _Atom]
     except AttributeError as e:
         bk_logger.info("libX11 missing expected symbol (%s); using fallback", e)
         _xlib = False
         return None
 
     _xlib = lib
+    return lib
+
+
+# Lazily-initialised libXfixes handle: None = not tried yet, False = unavailable.
+_xfixes = None
+
+
+def _load_xfixes():
+    global _xfixes
+    if _xfixes is not None:
+        return _xfixes or None
+
+    lib = None
+    for name in ("libXfixes.so.3", "libXfixes.so"):
+        try:
+            lib = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        bk_logger.info("libXfixes not found; clipboard change tracking by owner")
+        _xfixes = False
+        return None
+
+    try:
+        int_p = ctypes.POINTER(ctypes.c_int)
+        lib.XFixesQueryExtension.restype = ctypes.c_int
+        lib.XFixesQueryExtension.argtypes = [ctypes.c_void_p, int_p, int_p]
+        lib.XFixesQueryVersion.restype = ctypes.c_int
+        lib.XFixesQueryVersion.argtypes = [ctypes.c_void_p, int_p, int_p]
+        lib.XFixesSelectSelectionInput.restype = None
+        lib.XFixesSelectSelectionInput.argtypes = [
+            ctypes.c_void_p,
+            _Window,
+            _Atom,
+            ctypes.c_ulong,
+        ]
+    except AttributeError as e:
+        bk_logger.info("libXfixes missing expected symbol (%s)", e)
+        _xfixes = False
+        return None
+
+    _xfixes = lib
     return lib
 
 
@@ -175,10 +237,55 @@ _atom_utf8 = None
 _atom_prop = None
 _atom_incr = None
 
+# Change tracking, so a clipboard that can't be read costs one timeout per
+# change instead of one per tick.
+# Event type of XFixesSelectionNotify on this connection; None = no XFixes.
+_xfixes_notify_type = None
+# XFixes mode: True until the current clipboard contents have been read once.
+_clipboard_changed = True
+# Fallback mode: owner window whose last read failed, skipped until it changes.
+_failed_owner = None
+
+
+def _watch_clipboard_changes(display: int, window: int, atom: int):
+    """Ask the X server to notify us whenever the CLIPBOARD owner changes.
+
+    Args:
+        display: Open X display pointer.
+        window: Our own window, which receives the notify events.
+        atom: The CLIPBOARD atom.
+
+    Returns:
+        The XFixesSelectionNotify event type, or None if XFixes is unavailable.
+    """
+    xfixes = _load_xfixes()
+    if xfixes is None:
+        return None
+    try:
+        event_base = ctypes.c_int()
+        error_base = ctypes.c_int()
+        if not xfixes.XFixesQueryExtension(
+            display, ctypes.byref(event_base), ctypes.byref(error_base)
+        ):
+            return None
+        # The server requires the version handshake before any other request.
+        major = ctypes.c_int(5)
+        minor = ctypes.c_int(0)
+        if not xfixes.XFixesQueryVersion(
+            display, ctypes.byref(major), ctypes.byref(minor)
+        ):
+            return None
+        xfixes.XFixesSelectSelectionInput(display, window, atom, _XFIXES_SELECTION_MASK)
+    except Exception as e:
+        bk_logger.info("XFixes clipboard watch failed (%s); tracking by owner", e)
+        return None
+    return event_base.value + _XFIXES_SELECTION_NOTIFY
+
 
 def _ensure_connection(lib):
     global _display, _window
     global _atom_clipboard, _atom_utf8, _atom_prop, _atom_incr
+    global _xfixes_notify_type, _clipboard_changed, _failed_owner
     if _display is not None:
         return True
 
@@ -198,11 +305,15 @@ def _ensure_connection(lib):
     _atom_utf8 = lib.XInternAtom(display, b"UTF8_STRING", False)
     _atom_prop = lib.XInternAtom(display, b"BLENDERKIT_CLIPBOARD", False)
     _atom_incr = lib.XInternAtom(display, b"INCR", False)
+    _xfixes_notify_type = _watch_clipboard_changes(display, window, _atom_clipboard)
+    _clipboard_changed = True
+    _failed_owner = None
     return True
 
 
 def _reset_connection(lib):
-    global _display, _window
+    global _display, _window, _xfixes_notify_type
+    _xfixes_notify_type = None
     if _display is not None:
         try:
             if _window:
@@ -252,13 +363,113 @@ def is_available():
     return _load_xlib() is not None
 
 
-def get_clipboard_text(timeout=0.2):
-    """Return the CLIPBOARD selection as text, or None if unavailable/timed out.
+def _note_event(event):
+    """Record a clipboard change if ``event`` is an XFixes selection notify."""
+    global _clipboard_changed
+    if _xfixes_notify_type is not None and event.type == _xfixes_notify_type:
+        _clipboard_changed = True
 
-    Never blocks longer than ``timeout`` seconds. A None result means "could not
-    read this tick" (no owner, refused, timed out, or empty) and callers should
-    simply skip; it must NOT be treated as an empty clipboard to act on.
+
+def _drain_events(lib):
+    """Handle queued events without blocking.
+
+    Picks up XFixes change notifications and discards SelectionNotify replies
+    that arrived after an earlier read had already timed out, so they can't be
+    mistaken for the answer to the next request.
     """
+    event = _XEventBuffer()
+    while lib.XPending(_display) > 0:
+        lib.XNextEvent(_display, ctypes.byref(event))
+        _note_event(event)
+
+
+def _should_read(lib: ctypes.CDLL):
+    """Decide whether this tick may contact the clipboard owner.
+
+    Args:
+        lib: The loaded libX11 handle.
+
+    Returns:
+        Tuple ``(read, owner)``. ``owner`` is the owner window in fallback mode
+        (to remember it if the read fails), or None in XFixes mode.
+    """
+    global _clipboard_changed
+    if _xfixes_notify_type is not None:
+        if not _clipboard_changed:
+            return False, None
+        # Cleared before reading: a change that lands during the read sets it
+        # again, so the new contents are read on the next tick.
+        _clipboard_changed = False
+        return True, None
+
+    # No XFixes: the X server (not the owner) answers this, so it can't block.
+    owner = lib.XGetSelectionOwner(_display, _atom_clipboard)
+    if not owner or owner == _failed_owner:
+        return False, owner
+    return True, owner
+
+
+def _request_text(lib: ctypes.CDLL, timeout: float):
+    """Ask the owner for the CLIPBOARD as UTF-8, waiting at most ``timeout``.
+
+    Args:
+        lib: The loaded libX11 handle.
+        timeout: Maximum seconds to wait for the owner's reply.
+
+    Returns:
+        The clipboard text, or None if refused, timed out, empty or INCR.
+    """
+    lib.XConvertSelection(
+        _display,
+        _atom_clipboard,
+        _atom_utf8,
+        _atom_prop,
+        _window,
+        _CURRENT_TIME,
+    )
+    lib.XFlush(_display)
+
+    fd = lib.XConnectionNumber(_display)
+    deadline = time.monotonic() + timeout
+    event = _XEventBuffer()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        readable, _, _ = select.select([fd], [], [], remaining)
+        if not readable:
+            return None
+        while lib.XPending(_display) > 0:
+            lib.XNextEvent(_display, ctypes.byref(event))
+            if event.type != _SELECTION_NOTIFY:
+                _note_event(event)
+                continue
+            sel = ctypes.cast(
+                ctypes.byref(event), ctypes.POINTER(_XSelectionEvent)
+            ).contents
+            if sel.property == 0:
+                return None  # conversion refused (e.g. dead/absent owner)
+            return _read_property(lib)
+
+
+def get_clipboard_text(timeout: float = 0.2):
+    """Return the CLIPBOARD selection as text, or None if there is nothing new.
+
+    Never blocks longer than ``timeout`` seconds, and contacts the clipboard
+    owner at most once per clipboard change (see the module docstring), so a
+    clipboard that can't be read costs one timeout rather than one per call.
+
+    A None result means "nothing to act on this tick" (unchanged since the last
+    read, no owner, refused, timed out, or empty) and callers should simply
+    skip; it must NOT be treated as an empty clipboard to act on.
+
+    Args:
+        timeout: Maximum seconds to wait for the clipboard owner's reply.
+
+    Returns:
+        The clipboard text, or None.
+    """
+    global _failed_owner
     lib = _load_xlib()
     if lib is None:
         return None
@@ -266,37 +477,14 @@ def get_clipboard_text(timeout=0.2):
     try:
         if not _ensure_connection(lib):
             return None
-
-        lib.XConvertSelection(
-            _display,
-            _atom_clipboard,
-            _atom_utf8,
-            _atom_prop,
-            _window,
-            _CURRENT_TIME,
-        )
-        lib.XFlush(_display)
-
-        fd = lib.XConnectionNumber(_display)
-        deadline = time.monotonic() + timeout
-        event = _XEventBuffer()
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            readable, _, _ = select.select([fd], [], [], remaining)
-            if not readable:
-                return None
-            while lib.XPending(_display) > 0:
-                lib.XNextEvent(_display, ctypes.byref(event))
-                if event.type != _SELECTION_NOTIFY:
-                    continue
-                sel = ctypes.cast(
-                    ctypes.byref(event), ctypes.POINTER(_XSelectionEvent)
-                ).contents
-                if sel.property == 0:
-                    return None  # conversion refused (e.g. dead/absent owner)
-                return _read_property(lib)
+        _drain_events(lib)
+        read, owner = _should_read(lib)
+        if not read:
+            return None
+        text = _request_text(lib, timeout)
+        if owner is not None:
+            _failed_owner = owner if text is None else None
+        return text
     except Exception as e:
         bk_logger.warning("X11 clipboard read failed: %s", e)
         _reset_connection(lib)
