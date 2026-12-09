@@ -54,6 +54,10 @@ bk_logger = logging.getLogger(__name__)
 # )
 
 if "bpy" in locals():
+    # datas first: global_vars instantiates its classes at import time.
+    datas = reload(datas)
+    addon_variants = reload(addon_variants)
+    version_compare = reload(version_compare)
     global_vars = reload(global_vars)
     try:
         log = reload(log)
@@ -64,9 +68,14 @@ if "bpy" in locals():
 
     # alphabetically sorted all add-on modules since reload only happens from __init__.
     # modules with _bg are used for background computations in separate blender instance and that's why they don't need reload.
+    addon_updater = reload(addon_updater)
     addon_updater_ops = reload(addon_updater_ops)
     append_link = reload(append_link)
     timer = reload(timer)
+    viewport_utils = reload(viewport_utils)
+    bl_ui_resize_handle = reload(bl_ui_resize_handle)
+    mini_asset_bar = reload(mini_asset_bar)
+    layout = reload(layout)
     asset_bar_op = reload(asset_bar_op)
     asset_drag_op = reload(asset_drag_op)
     asset_inspector = reload(asset_inspector)
@@ -75,6 +84,7 @@ if "bpy" in locals():
     bkit_oauth = reload(bkit_oauth)
     categories = reload(categories)
     colors = reload(colors)
+    client_thread = reload(client_thread)
     client_lib = reload(client_lib)
     client_tasks = reload(client_tasks)
     clipboard_x11 = reload(clipboard_x11)
@@ -93,6 +103,7 @@ if "bpy" in locals():
     rating_nudge = reload(rating_nudge)
     comments_utils = reload(comments_utils)
     resolutions = reload(resolutions)
+    search_price = reload(search_price)
     search = reload(search)
     tasks_queue = reload(tasks_queue)
     thumbnail_queue = reload(thumbnail_queue)
@@ -127,13 +138,19 @@ if "bpy" in locals():
 else:
     import bpy
 
+    from . import datas, addon_variants, version_compare
     from . import global_vars, log
 
     log.configure_loggers()
 
     from . import addon_updater_ops
+    from . import addon_updater
     from . import timer
     from . import append_link
+    from . import viewport_utils
+    from .bl_ui_widgets import bl_ui_resize_handle
+    from .asset_bar import mini_asset_bar
+    from .asset_bar import layout
     from .asset_bar import asset_bar_op
     from .asset_bar import asset_drag_op
     from . import asset_inspector
@@ -162,6 +179,7 @@ else:
     from . import rating_nudge
     from . import comments_utils
     from . import resolutions
+    from . import search_price
     from . import search
     from . import tasks_queue
     from . import thumbnail_queue
