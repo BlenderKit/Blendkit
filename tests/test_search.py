@@ -228,7 +228,9 @@ class TestAddonVariantSearch(unittest.TestCase):
                     self.assertEqual(parent["verificationStatus"], "uploaded")
                     self.assertNotIn("tooltip_data", parent)
                     owner = types.SimpleNamespace(
-                        open_mini_asset_bar=Mock(), select_mini_variant=Mock()
+                        open_mini_asset_bar=Mock(),
+                        select_mini_variant=Mock(),
+                        asset_button_anchor=Mock(return_value=None),
                     )
                     with patch.object(
                         search, "get_search_results", return_value=[parent]
