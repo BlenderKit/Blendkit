@@ -608,7 +608,10 @@ def check_clipboard():
     if clipboard_x11.is_available():
         # X11: bounded, non-blocking read so a dead selection owner cannot hang
         # Blender's main thread (issue #2244). None = unreadable this tick, skip.
-        current_clipboard = clipboard_x11.get_clipboard_text()
+        # A clipboard Blender owns itself is read from Blender's own memory.
+        current_clipboard = clipboard_x11.get_clipboard_text(
+            own_clipboard=lambda: str(bpy.context.window_manager.clipboard)
+        )
         if current_clipboard is None:
             return
     else:

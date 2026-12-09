@@ -48,6 +48,7 @@ import os
 import select
 import sys
 import time
+from typing import Callable, Optional
 
 
 bk_logger = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ bk_logger = logging.getLogger(__name__)
 _SELECTION_NOTIFY = 31
 _ANY_PROPERTY_TYPE = 0
 _CURRENT_TIME = 0
+_XA_CARDINAL = 6
 
 # XFixes constants (X11/extensions/Xfixes.h)
 _XFIXES_SELECTION_NOTIFY = 0  # added to the extension's event base
@@ -236,6 +238,7 @@ _atom_clipboard = None
 _atom_utf8 = None
 _atom_prop = None
 _atom_incr = None
+_atom_wm_pid = None
 
 # Change tracking, so a clipboard that can't be read costs one timeout per
 # change instead of one per tick.
@@ -284,7 +287,7 @@ def _watch_clipboard_changes(display: int, window: int, atom: int):
 
 def _ensure_connection(lib):
     global _display, _window
-    global _atom_clipboard, _atom_utf8, _atom_prop, _atom_incr
+    global _atom_clipboard, _atom_utf8, _atom_prop, _atom_incr, _atom_wm_pid
     global _xfixes_notify_type, _clipboard_changed, _failed_owner
     if _display is not None:
         return True
@@ -305,6 +308,7 @@ def _ensure_connection(lib):
     _atom_utf8 = lib.XInternAtom(display, b"UTF8_STRING", False)
     _atom_prop = lib.XInternAtom(display, b"BLENDERKIT_CLIPBOARD", False)
     _atom_incr = lib.XInternAtom(display, b"INCR", False)
+    _atom_wm_pid = lib.XInternAtom(display, b"_NET_WM_PID", False)
     _xfixes_notify_type = _watch_clipboard_changes(display, window, _atom_clipboard)
     _clipboard_changed = True
     _failed_owner = None
@@ -452,7 +456,55 @@ def _request_text(lib: ctypes.CDLL, timeout: float):
             return _read_property(lib)
 
 
-def get_clipboard_text(timeout: float = 0.2):
+def _owned_by_this_process(lib: ctypes.CDLL, owner: int):
+    """Check whether the clipboard owner window belongs to this process.
+
+    When something is copied inside Blender, Blender's own window owns the
+    CLIPBOARD. Asking it over X11 can't work: the request is answered by
+    Blender's event loop, which is blocked while we wait for the answer, so the
+    read always times out.
+
+    Args:
+        lib: The loaded libX11 handle.
+        owner: The CLIPBOARD owner window.
+
+    Returns:
+        True if the owner window's ``_NET_WM_PID`` is our process id.
+    """
+    actual_type = _Atom()
+    actual_format = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bytes_after = ctypes.c_ulong()
+    data_ptr = ctypes.POINTER(ctypes.c_ubyte)()
+    status = lib.XGetWindowProperty(
+        _display,
+        owner,
+        _atom_wm_pid,
+        0,
+        1,
+        False,
+        _XA_CARDINAL,
+        ctypes.byref(actual_type),
+        ctypes.byref(actual_format),
+        ctypes.byref(nitems),
+        ctypes.byref(bytes_after),
+        ctypes.byref(data_ptr),
+    )
+    if status != 0 or not data_ptr:
+        return False
+    try:
+        if actual_format.value != 32 or nitems.value < 1:
+            return False
+        # Xlib returns format-32 property data as an array of C longs.
+        pid = ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_ulong))[0]
+    finally:
+        lib.XFree(data_ptr)
+    return pid == os.getpid()
+
+
+def get_clipboard_text(
+    timeout: float = 0.2, own_clipboard: Optional[Callable[[], str]] = None
+):
     """Return the CLIPBOARD selection as text, or None if there is nothing new.
 
     Never blocks longer than ``timeout`` seconds, and contacts the clipboard
@@ -465,6 +517,10 @@ def get_clipboard_text(timeout: float = 0.2):
 
     Args:
         timeout: Maximum seconds to wait for the clipboard owner's reply.
+        own_clipboard: Callable returning the clipboard text, used instead of
+            X11 when this process (Blender) owns the clipboard. Blender's
+            ``window_manager.clipboard`` answers that from memory. If None, a
+            clipboard owned by this process is skipped.
 
     Returns:
         The clipboard text, or None.
@@ -481,8 +537,14 @@ def get_clipboard_text(timeout: float = 0.2):
         read, owner = _should_read(lib)
         if not read:
             return None
+        if owner is None:  # XFixes mode doesn't look up the owner by itself
+            owner = lib.XGetSelectionOwner(_display, _atom_clipboard)
+            if not owner:
+                return None
+        if _owned_by_this_process(lib, owner):
+            return own_clipboard() if own_clipboard is not None else None
         text = _request_text(lib, timeout)
-        if owner is not None:
+        if _xfixes_notify_type is None:
             _failed_owner = owner if text is None else None
         return text
     except Exception as e:

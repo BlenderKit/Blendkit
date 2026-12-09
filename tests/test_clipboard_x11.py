@@ -137,7 +137,7 @@ class TestEnsureConnection(ClipboardX11TestBase):
         lib.XOpenDisplay.return_value = 111
         lib.XDefaultRootWindow.return_value = 1
         lib.XCreateSimpleWindow.return_value = 222
-        lib.XInternAtom.side_effect = [10, 20, 30, 40]
+        lib.XInternAtom.side_effect = [10, 20, 30, 40, 50]
         return lib
 
     def test_success_sets_globals(self):
@@ -335,13 +335,16 @@ class TestChangeTracking(ClipboardX11TestBase):
         lib.XNextEvent.side_effect = next_event
         return lib, queue
 
-    def _call(self, lib, request):
+    def _call(self, lib, request, own=False, own_clipboard=None):
         with (
             mock.patch.object(clipboard_x11, "_load_xlib", return_value=lib),
             mock.patch.object(clipboard_x11, "_ensure_connection", return_value=True),
             mock.patch.object(clipboard_x11, "_request_text", request),
+            mock.patch.object(
+                clipboard_x11, "_owned_by_this_process", return_value=own
+            ),
         ):
-            return clipboard_x11.get_clipboard_text()
+            return clipboard_x11.get_clipboard_text(own_clipboard=own_clipboard)
 
     def _xfixes_mode(self, changed):
         clipboard_x11._display = 1
@@ -423,6 +426,78 @@ class TestChangeTracking(ClipboardX11TestBase):
         self.assertEqual(self._call(lib, request), "x")
         self.assertEqual(self._call(lib, request), "x")
         self.assertEqual(request.call_count, 2)
+
+
+class TestOwnClipboard(TestChangeTracking):
+    """Text copied inside Blender: Blender's window owns the clipboard."""
+
+    def test_self_owned_uses_own_clipboard_not_x11(self):
+        self._xfixes_mode(changed=True)
+        lib, _ = self._lib()
+        request = mock.MagicMock(return_value="x")
+        own = mock.MagicMock(return_value="Cube")
+        self.assertEqual(self._call(lib, request, own=True, own_clipboard=own), "Cube")
+        request.assert_not_called()
+        own.assert_called_once_with()
+
+    def test_self_owned_without_reader_skips(self):
+        self._xfixes_mode(changed=True)
+        lib, _ = self._lib()
+        request = mock.MagicMock(return_value="x")
+        self.assertIsNone(self._call(lib, request, own=True))
+        request.assert_not_called()
+
+    def test_xfixes_mode_without_owner_skips(self):
+        self._xfixes_mode(changed=True)
+        lib, _ = self._lib()
+        lib.XGetSelectionOwner.return_value = 0
+        request = mock.MagicMock(return_value="x")
+        self.assertIsNone(self._call(lib, request))
+        request.assert_not_called()
+
+    def test_self_owned_in_fallback_mode_is_not_marked_failed(self):
+        lib = self._fallback_lib([5, 5])
+        request = mock.MagicMock(return_value=None)
+        own = mock.MagicMock(return_value="Cube")
+        self.assertEqual(self._call(lib, request, own=True, own_clipboard=own), "Cube")
+        self.assertEqual(self._call(lib, request, own=True, own_clipboard=own), "Cube")
+        self.assertIsNone(clipboard_x11._failed_owner)
+        request.assert_not_called()
+
+
+class TestOwnedByThisProcess(ClipboardX11TestBase):
+    def _lib(self, pid, fmt=32, nitems=1, status=0):
+        lib = mock.MagicMock()
+        self._data = (ctypes.c_ulong * 1)(pid)
+
+        def get_property(*args):
+            args[8]._obj.value = fmt
+            args[9]._obj.value = nitems
+            args[11]._obj.contents = ctypes.cast(
+                self._data, ctypes.POINTER(ctypes.c_ubyte)
+            ).contents
+            return status
+
+        lib.XGetWindowProperty.side_effect = get_property
+        return lib
+
+    def test_own_pid(self):
+        lib = self._lib(clipboard_x11.os.getpid())
+        self.assertTrue(clipboard_x11._owned_by_this_process(lib, 7))
+        lib.XFree.assert_called_once()
+
+    def test_other_pid(self):
+        lib = self._lib(clipboard_x11.os.getpid() + 1)
+        self.assertFalse(clipboard_x11._owned_by_this_process(lib, 7))
+
+    def test_wrong_format(self):
+        lib = self._lib(clipboard_x11.os.getpid(), fmt=8)
+        self.assertFalse(clipboard_x11._owned_by_this_process(lib, 7))
+
+    def test_no_property(self):
+        lib = mock.MagicMock()
+        lib.XGetWindowProperty.return_value = 0  # data pointer stays NULL
+        self.assertFalse(clipboard_x11._owned_by_this_process(lib, 7))
 
 
 class TestWatchClipboardChanges(ClipboardX11TestBase):
