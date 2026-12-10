@@ -4192,12 +4192,12 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
 
             if self.asset_data.get(
                 "assetType"
-            ) == "addon" and not download.is_addon_installed(
+            ) == "addon" and not download.can_rate_addon(
                 self.selected_addon_data()
                 if self.asset_data.get("structure") == "variant_parent"
                 else self.asset_data
             ):
-                pass  # add-ons can only be rated once installed
+                pass  # add-ons can only be rated once installed (validators exempt)
             elif utils.user_is_owner(asset_data=self.asset_data):
                 pass  # do not ask creators to rate themselves
             elif (
@@ -4504,8 +4504,8 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         elif self.asset_data.get("assetType") == "author":
             pass  # authors are excluded from rating
         elif self.asset_data.get("assetType") == "addon":
-            # Add-ons can only be rated once they are installed.
-            if download.is_addon_installed(
+            # Add-ons can only be rated once they are installed (validators exempt).
+            if download.can_rate_addon(
                 self.selected_addon_data()
                 if self.asset_data.get("structure") == "variant_parent"
                 else self.asset_data

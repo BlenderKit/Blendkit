@@ -336,9 +336,9 @@ class FastRateMenu(Operator, ratings_utils.RatingProperties):
         if self.asset_id == "":
             return {"CANCELLED"}
 
-        # Add-ons can only be rated once they are installed.
+        # Add-ons can only be rated once they are installed (validators exempt).
         if self.asset_type == "addon":
-            if not download.is_addon_installed(self.asset_data):
+            if not download.can_rate_addon(self.asset_data):
                 reports.add_report("Install the add-on before rating it.", type="INFO")
                 return {"CANCELLED"}
 

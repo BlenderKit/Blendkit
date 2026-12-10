@@ -259,6 +259,11 @@ def is_addon_installed(asset_data: dict[str, Any]) -> bool:
     return get_addon_installation_status(asset_data).get("installed", False)
 
 
+def can_rate_addon(asset_data: dict[str, Any]) -> bool:
+    """Whether the user may rate this add-on: validators always, others once installed."""
+    return utils.profile_is_validator() or is_addon_installed(asset_data)
+
+
 def install_addon_from_local_file(
     asset_data: dict[str, Any],
     file_path: str,
