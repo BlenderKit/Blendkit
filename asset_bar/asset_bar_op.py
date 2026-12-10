@@ -577,6 +577,31 @@ def asset_bar_invoke(self, context, event):
 asset_bar_operator = None
 
 
+def live_asset_bar_operators() -> list:
+    """Return every running asset bar instance, most recently opened first.
+
+    ``asset_bar_operator`` only points at the last opened asset bar. With asset
+    bars open in several 3D views / workspaces, thumbnail updates sent only to
+    that one leave the others stuck on "Loading..." (e.g. the bar that was open
+    while a render ran). Finished and freed instances are skipped.
+    """
+    candidates = []
+    if asset_bar_operator is not None:
+        candidates.append(asset_bar_operator)
+    candidates.extend(reversed(BlenderKitAssetBarOperator.instances))
+    live = []
+    for op in candidates:
+        if any(op is other for other in live):
+            continue
+        try:
+            if getattr(op, "_finished", False):
+                continue
+        except ReferenceError:  # operator freed by Blender
+            continue
+        live.append(op)
+    return live
+
+
 def get_author_tooltip_data(asset_data):
     """Build tooltip_data for an author-type search result."""
     author_id = int(asset_data.get("id", asset_data.get("author", {}).get("id", 0)))

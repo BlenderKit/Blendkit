@@ -45,6 +45,8 @@ from typing import Any, Callable, List, Optional, Tuple
 
 import requests
 
+from . import client_lib  # only its thread-safe ack helpers are used here
+
 
 bk_logger = logging.getLogger(__name__)
 
@@ -257,6 +259,7 @@ def _poll_reports() -> None:
         fallback_urls = list(_report_fallback_urls)
     if url is None or data is None:
         return  # main thread has not seeded state yet
+    data, sent_acks = client_lib.with_report_acks(data)
 
     # On long failure streaks try the alternative ports the main thread knows
     # about. The main thread will reorder its preferred port if we recover.
@@ -276,6 +279,7 @@ def _poll_reports() -> None:
                     f"{resp.status_code}: {resp.text}", response=resp
                 )
             results = resp.json()
+            client_lib.confirm_report_acks(sent_acks)
             _reports_queue.put(results)
             _consecutive_failures = 0
             with _error_lock:

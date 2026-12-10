@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import time
 import unicodedata
 import urllib.parse
 import uuid
@@ -1093,20 +1094,85 @@ def handle_thumbnail_download_task(task: client_tasks.Task) -> None:
             )
     else:
         return
-    if asset_bar_op.asset_bar_operator is None:
-        return
+    thumbnail_type = task.data["thumbnail_type"]
+    for operator in asset_bar_op.live_asset_bar_operators():
+        try:
+            if thumbnail_type == "small":
+                operator.update_image(task.data["assetBaseId"])
+            elif thumbnail_type == "full":
+                operator.update_tooltip_image(task.data["assetBaseId"])
+            elif thumbnail_type in {"photo_full", "wire_full"}:
+                operator.needs_tooltip_update = True
+        except ReferenceError:  # operator freed between listing and update
+            continue
 
-    if task.data["thumbnail_type"] == "small":
-        asset_bar_op.asset_bar_operator.update_image(task.data["assetBaseId"])
-        return
 
-    if task.data["thumbnail_type"] == "full":
-        asset_bar_op.asset_bar_operator.update_tooltip_image(task.data["assetBaseId"])
-        return
+# Thumbnail metadata keys recovered from disk, mapped to the task's thumbnail_type.
+_RECOVERABLE_THUMBNAILS = {"thumbnail_small": "small", "thumbnail": "full"}
 
-    if task.data["thumbnail_type"] in {"photo_full", "wire_full"}:
-        asset_bar_op.asset_bar_operator.needs_tooltip_update = True
-        return
+
+def recover_thumbnails_from_disk(min_age: float = 1.0) -> int:
+    """Mark thumbnails as available when they are on disk but their task was lost.
+
+    The Client drops finished tasks from its queue as soon as it puts them in a
+    /report response. When the add-on's read of that response times out (busy
+    Client, e.g. during a render), those finished thumbnail tasks are lost and
+    the asset bar keeps showing "Loading..." although the file was downloaded.
+    This walks the current search results and synthesizes the missing
+    "finished" thumbnail tasks for files that already exist on disk.
+
+    The Client writes thumbnails in place (not via rename), so only files that
+    have not been modified for ``min_age`` seconds are trusted as complete; a
+    file still being written gets its regular finished task later anyway.
+
+    Returns:
+        Number of recovered thumbnails.
+    """
+    search_results = get_search_results()
+    if not search_results:
+        return 0
+
+    images_available = global_vars.DATA["images available"]
+    now = time.time()
+    recovered = 0
+    for asset in search_results:
+        if asset.get("placeholder") or asset.get("assetType") == "author":
+            continue
+        asset_base_id = asset.get("assetBaseId", "")
+        directory = paths.get_temp_dir("%s_search" % asset.get("assetType", ""))
+        for thumb_key, thumbnail_type in _RECOVERABLE_THUMBNAILS.items():
+            filename = asset.get(thumb_key, "")
+            if not filename:
+                continue
+            image_path = os.path.join(directory, filename)
+            if images_available.get(image_path) is not None:
+                continue
+            try:
+                stat = os.stat(image_path)
+            except OSError:
+                continue
+            if stat.st_size == 0 or now - stat.st_mtime < min_age:
+                continue
+            task = client_tasks.Task(
+                data={
+                    "assetBaseId": asset_base_id,
+                    "image_path": image_path,
+                    "thumbnail_type": thumbnail_type,
+                },
+                app_id="",
+                task_type="thumbnail_download",
+                message="thumbnail recovered from disk",
+                status="finished",
+            )
+            handle_thumbnail_download_task(task)
+            recovered += 1
+
+    if recovered:
+        bk_logger.info(
+            "Recovered %d thumbnail(s) from disk after a lost Client report",
+            recovered,
+        )
+    return recovered
 
 
 def _apply_thumbnail_download_path(data: dict) -> None:
@@ -1393,8 +1459,11 @@ def handle_fetch_gravatar_task(task: client_tasks.Task):
             return
         author.gravatarImg = gravatar_path
         # Notify asset bar to refresh author thumbnails
-        if asset_bar_op.asset_bar_operator is not None:
-            asset_bar_op.asset_bar_operator.update_image(str(author_id))
+        for operator in asset_bar_op.live_asset_bar_operators():
+            try:
+                operator.update_image(str(author_id))
+            except ReferenceError:
+                continue
 
 
 _pending_gravatar_authors: list = []

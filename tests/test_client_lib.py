@@ -766,3 +766,92 @@ class TestReportEvent(unittest.TestCase):
             client_lib.requests, "Session", side_effect=OSError("no client")
         ):
             client_lib.report_event("login_cancelled")
+
+
+class TestReportAcks(unittest.TestCase):
+    """Finished tasks received from the Client are acked on the next report."""
+
+    def setUp(self):
+        self._saved = dict(client_lib._pending_acks)
+        client_lib._pending_acks.clear()
+
+    def tearDown(self):
+        client_lib._pending_acks.clear()
+        client_lib._pending_acks.update(self._saved)
+
+    def test_only_finished_and_error_tasks_are_acked(self):
+        client_lib.queue_report_acks(
+            [
+                {"task_id": "f", "status": "finished", "task_type": "search"},
+                {"task_id": "e", "status": "error", "task_type": "asset_download"},
+                {"task_id": "r", "status": "created", "task_type": "asset_download"},
+                {"task_id": "s", "status": "finished", "task_type": "client_status"},
+                {"task_id": "c", "status": "finished", "task_type": "settings"},
+            ]
+        )
+        _, sent = client_lib.with_report_acks({})
+        self.assertEqual(sent, ["f", "e"])
+
+    def test_report_data_always_carries_ack_field(self):
+        data, sent = client_lib.with_report_acks({"app_id": 1})
+        self.assertEqual(data["ack_task_ids"], [])
+        self.assertEqual(sent, [])
+
+    def test_with_report_acks_does_not_mutate_input(self):
+        original = {"app_id": 1}
+        client_lib.with_report_acks(original)
+        self.assertNotIn("ack_task_ids", original)
+
+    def test_confirmed_acks_are_forgotten_new_ones_kept(self):
+        client_lib.queue_report_acks([{"task_id": "a", "status": "finished"}])
+        _, sent = client_lib.with_report_acks({})
+        client_lib.queue_report_acks([{"task_id": "b", "status": "finished"}])
+        client_lib.confirm_report_acks(sent)
+        _, sent = client_lib.with_report_acks({})
+        self.assertEqual(sent, ["b"])
+
+    def test_pending_acks_are_bounded(self):
+        with mock.patch.object(client_lib, "MAX_PENDING_ACKS", 3):
+            client_lib.queue_report_acks(
+                [{"task_id": str(i), "status": "finished"} for i in range(5)]
+            )
+        _, sent = client_lib.with_report_acks({})
+        self.assertEqual(sent, ["2", "3", "4"])
+
+    def test_get_reports_sends_acks_and_confirms_on_success(self):
+        client_lib.queue_report_acks([{"task_id": "a", "status": "finished"}])
+        saved_failed = global_vars.CLIENT_FAILED_REPORTS
+        global_vars.CLIENT_FAILED_REPORTS = 0
+        try:
+            with (
+                mock.patch.object(client_lib, "build_report_data", return_value={}),
+                mock.patch.object(
+                    client_lib, "request_report", return_value=[]
+                ) as request,
+            ):
+                client_lib.get_reports(1)
+        finally:
+            global_vars.CLIENT_FAILED_REPORTS = saved_failed
+        self.assertEqual(request.call_args.args[1]["ack_task_ids"], ["a"])
+        _, sent = client_lib.with_report_acks({})
+        self.assertEqual(sent, [])
+
+    def test_get_reports_keeps_acks_on_failure(self):
+        client_lib.queue_report_acks([{"task_id": "a", "status": "finished"}])
+        saved_failed = global_vars.CLIENT_FAILED_REPORTS
+        global_vars.CLIENT_FAILED_REPORTS = 0
+        try:
+            with (
+                mock.patch.object(client_lib, "build_report_data", return_value={}),
+                mock.patch.object(
+                    client_lib,
+                    "request_report",
+                    side_effect=requests.ReadTimeout("slow"),
+                ),
+            ):
+                with self.assertRaises(requests.ReadTimeout):
+                    client_lib.get_reports(1)
+        finally:
+            global_vars.CLIENT_FAILED_REPORTS = saved_failed
+        _, sent = client_lib.with_report_acks({})
+        self.assertEqual(sent, ["a"])
