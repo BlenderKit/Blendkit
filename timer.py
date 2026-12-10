@@ -153,6 +153,9 @@ def _handle_busy_client(exception: Exception) -> bool:
     unresponsive longer than CLIENT_BUSY_GRACE_PERIOD is handed back to the
     regular failure path.
 
+    Args:
+        exception: The exception raised by the failed poll.
+
     Returns:
         True if the timeout was treated as "busy" and the caller should just
         retry later; False if regular failure handling should run.

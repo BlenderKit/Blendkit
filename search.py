@@ -1125,6 +1125,9 @@ def recover_thumbnails_from_disk(min_age: float = 1.0) -> int:
     have not been modified for ``min_age`` seconds are trusted as complete; a
     file still being written gets its regular finished task later anyway.
 
+    Args:
+        min_age: Seconds a file must be unmodified before it is trusted as complete.
+
     Returns:
         Number of recovered thumbnails.
     """
