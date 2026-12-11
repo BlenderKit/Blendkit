@@ -259,6 +259,262 @@ class TestHandleFailedReports(unittest.TestCase):
         self.assertAlmostEqual(delay, 0.5)
 
 
+class TestHandleBusyClient(unittest.TestCase):
+    def setUp(self):
+        self._saved_busy = timer._client_busy_since
+        timer._client_busy_since = None
+
+    def tearDown(self):
+        timer._client_busy_since = self._saved_busy
+
+    def test_read_timeout_with_alive_process_is_busy(self):
+        with mock.patch.object(
+            timer.client_lib, "is_client_process_alive", return_value=True
+        ):
+            self.assertTrue(timer._handle_busy_client(requests.ReadTimeout("slow")))
+        self.assertIsNotNone(timer._client_busy_since)
+
+    def test_read_timeout_with_dead_process_is_failure(self):
+        with mock.patch.object(
+            timer.client_lib, "is_client_process_alive", return_value=False
+        ):
+            self.assertFalse(timer._handle_busy_client(requests.ReadTimeout("slow")))
+
+    def test_connection_error_is_failure(self):
+        with mock.patch.object(
+            timer.client_lib, "is_client_process_alive", return_value=True
+        ):
+            self.assertFalse(
+                timer._handle_busy_client(requests.ConnectionError("refused"))
+            )
+
+    def test_busy_too_long_is_failure(self):
+        timer._client_busy_since = 1000.0
+        with (
+            mock.patch.object(
+                timer.client_lib, "is_client_process_alive", return_value=True
+            ),
+            mock.patch.object(
+                timer.time,
+                "monotonic",
+                return_value=1000.0 + timer.CLIENT_BUSY_GRACE_PERIOD + 1,
+            ),
+        ):
+            self.assertFalse(timer._handle_busy_client(requests.ReadTimeout("slow")))
+
+
+class TestClientCommunicationTimerBusyAndRender(unittest.TestCase):
+    def setUp(self):
+        self._saved_failed = global_vars.CLIENT_FAILED_REPORTS
+        self._saved_accessible = global_vars.CLIENT_ACCESSIBLE
+        self._saved_busy = timer._client_busy_since
+        self._saved_last_poll = timer._last_poll_time
+        self._saved_lost_at = timer._reports_lost_at
+        timer._reports_lost_at = None
+        global_vars.CLIENT_FAILED_REPORTS = 0
+        global_vars.CLIENT_ACCESSIBLE = True
+        timer._client_busy_since = None
+        timer._last_poll_time = 0.0
+        self.prefs = SimpleNamespace(
+            use_clipboard_scan=False,
+            client_polling=0.3,
+            experimental_features=False,
+            thread_communication=False,
+        )
+
+    def tearDown(self):
+        global_vars.CLIENT_FAILED_REPORTS = self._saved_failed
+        global_vars.CLIENT_ACCESSIBLE = self._saved_accessible
+        timer._client_busy_since = self._saved_busy
+        timer._last_poll_time = self._saved_last_poll
+        timer._reports_lost_at = self._saved_lost_at
+
+    def _patches(self, rendering, get_reports):
+        addons = {timer.__package__: SimpleNamespace(preferences=self.prefs)}
+        return (
+            mock.patch.object(
+                timer.bpy,
+                "context",
+                SimpleNamespace(preferences=SimpleNamespace(addons=addons)),
+            ),
+            mock.patch.object(timer, "_is_rendering", return_value=rendering),
+            mock.patch.object(timer.client_lib, "get_reports", get_reports),
+            mock.patch.object(timer.client_thread, "is_running", return_value=False),
+            mock.patch.object(timer.download, "prune_stalled_downloads"),
+            mock.patch.object(timer.download, "download_tasks", {}),
+        )
+
+    def test_busy_timeout_keeps_client_accessible(self):
+        get_reports = mock.Mock(side_effect=requests.ReadTimeout("slow"))
+        p1, p2, p3, p4, p5, p6 = self._patches(False, get_reports)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            mock.patch.object(
+                timer.client_lib, "is_client_process_alive", return_value=True
+            ),
+            mock.patch.object(timer, "handle_failed_reports") as failed,
+        ):
+            delay = timer.client_communication_timer()
+        failed.assert_not_called()
+        self.assertTrue(global_vars.CLIENT_ACCESSIBLE)
+        self.assertEqual(global_vars.CLIENT_FAILED_REPORTS, 0)
+        self.assertEqual(delay, 0.3)
+
+    def test_render_throttles_polling(self):
+        get_reports = mock.Mock(return_value=[])
+        p1, p2, p3, p4, p5, p6 = self._patches(True, get_reports)
+        with p1, p2, p3, p4, p5, p6:
+            first = timer.client_communication_timer()
+            second = timer.client_communication_timer()
+        # First tick polls, second is within RENDER_POLL_INTERVAL and skips.
+        get_reports.assert_called_once()
+        self.assertEqual(first, timer.RENDER_CHECK_INTERVAL)
+        self.assertEqual(second, timer.RENDER_CHECK_INTERVAL)
+
+    def test_failed_poll_triggers_thumbnail_recovery(self):
+        get_reports = mock.Mock(side_effect=requests.ReadTimeout("slow"))
+        p1, p2, p3, p4, p5, p6 = self._patches(False, get_reports)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            mock.patch.object(
+                timer.client_lib, "is_client_process_alive", return_value=True
+            ),
+            mock.patch.object(timer.search, "recover_thumbnails_from_disk") as rec,
+        ):
+            timer.client_communication_timer()  # lost poll
+            rec.assert_not_called()
+            get_reports.side_effect = None
+            get_reports.return_value = []
+            timer.client_communication_timer()  # next successful poll
+        rec.assert_called_once()
+
+    def test_no_recovery_without_lost_poll(self):
+        get_reports = mock.Mock(return_value=[])
+        p1, p2, p3, p4, p5, p6 = self._patches(False, get_reports)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            mock.patch.object(timer.search, "recover_thumbnails_from_disk") as rec,
+        ):
+            timer.client_communication_timer()
+        rec.assert_not_called()
+
+    def test_thread_error_keeps_collected_batches(self):
+        self.prefs.experimental_features = True
+        self.prefs.thread_communication = True
+        saved_pending = list(timer.pending_tasks)
+        saved_seen = timer._seen_finished_task_ids.copy()
+        timer.pending_tasks.clear()
+        p1, p2, p3, p4, p5, p6 = self._patches(False, mock.Mock())
+        try:
+            with (
+                p1,
+                p2,
+                p3,
+                p4,
+                p5,
+                p6,
+                mock.patch.object(timer.client_thread, "update_state"),
+                mock.patch.object(timer.client_thread, "start"),
+                mock.patch.object(
+                    timer.client_thread,
+                    "drain_reports",
+                    return_value=(
+                        [[raw_task("kept")]],
+                        requests.ReadTimeout("slow"),
+                        None,
+                    ),
+                ),
+                mock.patch.object(
+                    timer.client_lib, "build_report_data", return_value={}
+                ),
+                mock.patch.object(timer.client_lib, "queue_report_acks"),
+                mock.patch.object(
+                    timer.client_lib, "is_client_process_alive", return_value=True
+                ),
+            ):
+                timer.client_communication_timer()
+            self.assertEqual([t.task_id for t in timer.pending_tasks], ["kept"])
+        finally:
+            timer.pending_tasks.clear()
+            timer.pending_tasks.extend(saved_pending)
+            timer._seen_finished_task_ids.clear()
+            timer._seen_finished_task_ids.update(saved_seen)
+
+    def test_normal_rate_after_render(self):
+        get_reports = mock.Mock(return_value=[])
+        timer._last_poll_time = timer.time.monotonic()  # just polled during render
+        p1, p2, p3, p4, p5, p6 = self._patches(False, get_reports)
+        with p1, p2, p3, p4, p5, p6:
+            delay = timer.client_communication_timer()
+        get_reports.assert_called_once()
+        self.assertEqual(delay, 0.3)
+
+
+def raw_task(task_id, status="finished", task_type="search"):
+    """A task dict as the Client sends it in a /report response."""
+    return {
+        "data": {},
+        "task_id": task_id,
+        "app_id": 1,
+        "task_type": task_type,
+        "message": "",
+        "message_detailed": "",
+        "progress": 100,
+        "status": status,
+        "result": {},
+    }
+
+
+class TestAcceptReports(unittest.TestCase):
+    def setUp(self):
+        self._saved_seen = timer._seen_finished_task_ids.copy()
+        timer._seen_finished_task_ids.clear()
+
+    def tearDown(self):
+        timer._seen_finished_task_ids.clear()
+        timer._seen_finished_task_ids.update(self._saved_seen)
+
+    def test_duplicate_finished_task_is_skipped_but_acked_again(self):
+        with mock.patch.object(timer.client_lib, "queue_report_acks") as ack:
+            first = timer._accept_reports([raw_task("a")])
+            second = timer._accept_reports([raw_task("a")])
+        self.assertEqual([t.task_id for t in first], ["a"])
+        self.assertEqual(second, [])
+        self.assertEqual(ack.call_count, 2)
+
+    def test_running_task_updates_are_never_deduplicated(self):
+        with mock.patch.object(timer.client_lib, "queue_report_acks"):
+            first = timer._accept_reports([raw_task("r", status="created")])
+            second = timer._accept_reports([raw_task("r", status="created")])
+            done = timer._accept_reports([raw_task("r", status="finished")])
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(done[0].status, "finished")
+
+    def test_seen_ids_are_bounded(self):
+        with (
+            mock.patch.object(timer, "MAX_SEEN_FINISHED_TASKS", 2),
+            mock.patch.object(timer.client_lib, "queue_report_acks"),
+        ):
+            timer._accept_reports([raw_task(str(i)) for i in range(4)])
+        self.assertEqual(list(timer._seen_finished_task_ids), ["2", "3"])
+
+
 class TestCancelAllTasks(unittest.TestCase):
     def test_clears_pending_and_calls_dependencies(self):
         timer.pending_tasks.append(make_task())

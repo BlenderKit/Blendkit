@@ -16,6 +16,9 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
+from __future__ import annotations
+
+import collections
 import logging
 import os
 import queue
@@ -69,6 +72,119 @@ THUMBNAIL_BUILD_TIME_BUDGET = 0.1
 # and makes Blender appear to hang. This acts as a simple circuit breaker.
 CLIENT_RESTART_MIN_INTERVAL = 5.0
 _last_client_start_attempt = 0.0
+
+# Polling interval (seconds) while Blender renders. Rendering saturates the CPU,
+# so polling at full speed only produces read timeouts and log noise. Must stay
+# well below the Client's inactivity tolerance for /report add-ons (120 s in
+# bk_client inactivityTolerance), otherwise the Client unsubscribes us and
+# shuts down mid-render.
+RENDER_POLL_INTERVAL = 5.0
+# How often the timer wakes during a render just to check whether the render
+# ended (no HTTP request), so full-speed polling resumes promptly afterwards.
+RENDER_CHECK_INTERVAL = 0.5
+_last_poll_time = 0.0
+
+# How long (seconds) a Client process we spawned may keep timing out on polls
+# while still alive, before we stop treating it as "busy" and fall back to the
+# regular failure handling (user-facing error, restart on another port).
+CLIENT_BUSY_GRACE_PERIOD = 60.0
+_client_busy_since: float | None = None
+
+# The Client drops finished tasks as soon as it puts them in a /report
+# response, so a poll whose response we failed to read loses them. Thumbnails
+# are the visible casualty (stuck on "Loading..."): for this many seconds after
+# a failed poll, thumbnails already on disk are recovered on each successful
+# poll (see search.recover_thumbnails_from_disk).
+THUMBNAIL_RECOVERY_WINDOW = 10.0
+_reports_lost_at: float | None = None
+
+# An ack-aware Client re-sends finished/error tasks until it receives our ack,
+# and the poll worker may fetch a report before the main thread has acked the
+# previous one, so the same finished task can arrive more than once. IDs of
+# finished tasks already handled are remembered (bounded) to skip duplicates.
+MAX_SEEN_FINISHED_TASKS = 5000
+_seen_finished_task_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
+
+
+def _to_task(task: dict) -> client_tasks.Task:
+    """Convert one task dict from a /report response to a Task."""
+    return client_tasks.Task(
+        data=task["data"],
+        task_id=task["task_id"],
+        app_id=task["app_id"],
+        task_type=task["task_type"],
+        message=task["message"],
+        message_detailed=task["message_detailed"],
+        progress=task["progress"],
+        status=task["status"],
+        result=task["result"],
+    )
+
+
+def _accept_reports(raw_tasks: list) -> list[client_tasks.Task]:
+    """Ack received finished tasks and convert the not-yet-seen ones to Tasks."""
+    client_lib.queue_report_acks(raw_tasks)
+    accepted = []
+    for raw in raw_tasks:
+        if raw.get("status") in ("finished", "error"):
+            task_id = raw.get("task_id", "")
+            if task_id in _seen_finished_task_ids:
+                continue  # duplicate re-sent before our ack reached the Client
+            _seen_finished_task_ids[task_id] = None
+            while len(_seen_finished_task_ids) > MAX_SEEN_FINISHED_TASKS:
+                _seen_finished_task_ids.popitem(last=False)
+        accepted.append(_to_task(raw))
+    return accepted
+
+
+def _is_rendering() -> bool:
+    """True while a render job (F12 / viewport-independent render) is running."""
+    try:
+        return bool(bpy.app.is_job_running("RENDER"))
+    except Exception:
+        return False
+
+
+def _handle_busy_client(exception: Exception) -> bool:
+    """Swallow a poll read timeout when our Client process is alive but busy.
+
+    Under heavy CPU load (rendering, baking, simulations) the Client may not
+    answer within POLL_TIMEOUT. That is not a failure: the process is running,
+    it is just slow. Treating it as one flips CLIENT_ACCESSIBLE off and back on
+    every few seconds and logs misleading warnings. A Client that stays
+    unresponsive longer than CLIENT_BUSY_GRACE_PERIOD is handed back to the
+    regular failure path.
+
+    Args:
+        exception: The exception raised by the failed poll.
+
+    Returns:
+        True if the timeout was treated as "busy" and the caller should just
+        retry later; False if regular failure handling should run.
+    """
+    global _client_busy_since
+
+    if not isinstance(exception, requests.ReadTimeout):
+        return False
+    if not client_lib.is_client_process_alive():
+        return False
+
+    now = time.monotonic()
+    if _client_busy_since is None:
+        _client_busy_since = now
+    busy_for = now - _client_busy_since
+    if busy_for > CLIENT_BUSY_GRACE_PERIOD:
+        bk_logger.warning(
+            "Blendkit-Client alive but unresponsive for %.0fs; treating as failed",
+            busy_for,
+        )
+        return False
+
+    bk_logger.debug(
+        "Blendkit-Client busy (poll read timeout, process alive for %.1fs of timeouts)",
+        busy_for,
+    )
+    return True
 
 
 def _maybe_start_client(force: bool = False) -> bool:
@@ -225,11 +341,22 @@ def client_communication_timer():
     polling is delegated to ``client_thread`` and we only drain the results
     here. Task dispatch (``handle_task``) always happens on the main thread.
     """
-    global pending_tasks
+    global pending_tasks, _client_busy_since, _last_poll_time, _reports_lost_at
     bk_logger.log(5, "Getting tasks from Client")
     user_preferences = bpy.context.preferences.addons[__package__].preferences
     if user_preferences.use_clipboard_scan:
         search.check_clipboard()
+
+    rendering = _is_rendering()
+    poll_interval = user_preferences.client_polling
+    if rendering:
+        # During a render poll slowly, but keep polling so the Client does not
+        # unsubscribe us. The timer itself keeps ticking fast and cheaply, so
+        # the normal rate resumes right after the render ends.
+        poll_interval = max(RENDER_POLL_INTERVAL, poll_interval)
+        if time.monotonic() - _last_poll_time < poll_interval:
+            return RENDER_CHECK_INTERVAL
+    _last_poll_time = time.monotonic()
 
     use_thread = _thread_communication_enabled(user_preferences)
     results: list = []
@@ -247,7 +374,7 @@ def client_communication_timer():
             report_url=client_lib.get_report_url(),
             report_data=report_data,
             fallback_urls=fallback_urls,
-            poll_interval=user_preferences.client_polling,
+            poll_interval=poll_interval,
             api_key=api_key,
         )
         client_thread.start()
@@ -256,11 +383,15 @@ def client_communication_timer():
         if recovered_port:
             client_lib.reorder_ports(recovered_port)
         if err is not None:
+            _reports_lost_at = time.monotonic()
             download.prune_stalled_downloads(now=time.monotonic())
-            next_delay = handle_failed_reports(err)
-            # Batches collected alongside an error are stale; drop them so we
-            # process fresh ones once the Client recovers.
-            return next_delay
+            # Batches collected before the error are real results the Client
+            # may already have deleted; keep them for the next successful tick.
+            for batch in batches:
+                pending_tasks.extend(_accept_reports(batch))
+            if _handle_busy_client(err):
+                return RENDER_CHECK_INTERVAL if rendering else poll_interval
+            return handle_failed_reports(err)
 
         for batch in batches:
             results.extend(batch)
@@ -278,8 +409,14 @@ def client_communication_timer():
             got_successful_reports = True
             global_vars.CLIENT_FAILED_REPORTS = 0
         except Exception as e:
+            _reports_lost_at = time.monotonic()
             download.prune_stalled_downloads(now=time.monotonic())
+            if _handle_busy_client(e):
+                return RENDER_CHECK_INTERVAL if rendering else poll_interval
             return handle_failed_reports(e)
+
+    if got_successful_reports:
+        _client_busy_since = None
 
     if global_vars.CLIENT_ACCESSIBLE is False and got_successful_reports:
         bk_logger.info(
@@ -290,22 +427,7 @@ def client_communication_timer():
         wm.blenderkitUI.logo_status = "logo"
 
     bk_logger.log(5, "Handling tasks")
-    results_converted_tasks = []
-
-    # convert to task type
-    for task in results:
-        task = client_tasks.Task(
-            data=task["data"],
-            task_id=task["task_id"],
-            app_id=task["app_id"],
-            task_type=task["task_type"],
-            message=task["message"],
-            message_detailed=task["message_detailed"],
-            progress=task["progress"],
-            status=task["status"],
-            result=task["result"],
-        )
-        results_converted_tasks.append(task)
+    results_converted_tasks = _accept_reports(results)
 
     # add pending tasks which were already parsed but not handled
     results_converted_tasks.extend(pending_tasks)
@@ -339,9 +461,23 @@ def client_communication_timer():
         # Re-queue for the next timer step (drained at the top of this function).
         pending_tasks.extend(deferred_thumbs)
 
+    if (
+        _reports_lost_at is not None
+        and time.monotonic() - _reports_lost_at < THUMBNAIL_RECOVERY_WINDOW
+    ):
+        try:
+            search.recover_thumbnails_from_disk()
+        except Exception:
+            bk_logger.exception("Thumbnail recovery from disk failed")
+
     download.prune_stalled_downloads(now=time.monotonic())
     bk_logger.log(5, "Task handling finished")
-    delay = user_preferences.client_polling
+    delay = poll_interval
+    if rendering:
+        # Skip the fast-path intervals below; nothing visible needs updating
+        # while the render saturates the CPU. The next ticks only check
+        # whether the render is still running (see the top of this function).
+        return RENDER_CHECK_INTERVAL
     if deferred_thumbs:
         # Come back soon to keep draining the backlog without busy-polling.
         return min(0.05, delay)

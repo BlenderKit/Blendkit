@@ -807,3 +807,138 @@ class TestFailedSearchHistory(unittest.TestCase):
         self.add_step("a", results=[])
         self.assertFalse(search.merge_duplicate_history_step("missing"))
         self.assertEqual(self.history_ids(), ["a"])
+
+
+class TestRecoverThumbnailsFromDisk(unittest.TestCase):
+    """Thumbnails whose finished task was lost are recovered from disk."""
+
+    def setUp(self):
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = self._tmp.name
+        self._saved_available = global_vars.DATA.get("images available")
+        global_vars.DATA["images available"] = {}
+
+    def tearDown(self):
+        global_vars.DATA["images available"] = self._saved_available
+        self._tmp.cleanup()
+
+    def _write(self, name, age=10.0, content=b"img"):
+        import os
+        import time
+
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(content)
+        past = time.time() - age
+        os.utime(path, (past, past))
+        return path
+
+    def _run(self, results):
+        handled = []
+        with (
+            patch.object(search, "get_search_results", return_value=results),
+            patch.object(search.paths, "get_temp_dir", return_value=self.dir),
+            patch.object(
+                search, "handle_thumbnail_download_task", side_effect=handled.append
+            ),
+        ):
+            count = search.recover_thumbnails_from_disk()
+        return count, handled
+
+    def test_recovers_missing_thumbnail_on_disk(self):
+        path = self._write("a_small.png")
+        asset = {
+            "assetBaseId": "a",
+            "assetType": "scene",
+            "thumbnail_small": "a_small.png",
+            "thumbnail": "",
+        }
+        count, handled = self._run([asset])
+        self.assertEqual(count, 1)
+        self.assertEqual(handled[0].data["image_path"], path)
+        self.assertEqual(handled[0].data["thumbnail_type"], "small")
+        self.assertEqual(handled[0].status, "finished")
+
+    def test_skips_already_known_and_missing_files(self):
+        known = self._write("known.png")
+        global_vars.DATA["images available"][known] = True
+        assets = [
+            {"assetBaseId": "k", "assetType": "scene", "thumbnail_small": "known.png"},
+            {"assetBaseId": "m", "assetType": "scene", "thumbnail_small": "nope.png"},
+        ]
+        count, handled = self._run(assets)
+        self.assertEqual(count, 0)
+        self.assertEqual(handled, [])
+
+    def test_skips_file_still_being_written(self):
+        self._write("fresh.png", age=0.0)
+        self._write("empty.png", content=b"")
+        assets = [
+            {"assetBaseId": "f", "assetType": "scene", "thumbnail_small": "fresh.png"},
+            {"assetBaseId": "e", "assetType": "scene", "thumbnail_small": "empty.png"},
+        ]
+        count, _ = self._run(assets)
+        self.assertEqual(count, 0)
+
+    def test_skips_placeholders(self):
+        self._write("p.png")
+        assets = [
+            {"placeholder": True, "assetType": "scene", "thumbnail_small": "p.png"}
+        ]
+        count, _ = self._run(assets)
+        self.assertEqual(count, 0)
+
+
+class TestThumbnailUpdateReachesAllAssetBars(unittest.TestCase):
+    """A finished thumbnail must refresh every open asset bar, not just the last."""
+
+    def setUp(self):
+        self.asset_bar_op = search.asset_bar_op
+        self._saved_available = global_vars.DATA.get("images available")
+        global_vars.DATA["images available"] = {}
+
+    def tearDown(self):
+        global_vars.DATA["images available"] = self._saved_available
+
+    def _task(self, thumbnail_type="small"):
+        return client_tasks.Task(
+            data={
+                "assetBaseId": "a",
+                "image_path": "C:/nowhere/a.png",
+                "thumbnail_type": thumbnail_type,
+            },
+            app_id="",
+            task_type="thumbnail_download",
+            status="finished",
+        )
+
+    def test_small_thumbnail_updates_every_live_asset_bar(self):
+        older = Mock(_finished=False)
+        newer = Mock(_finished=False)
+        finished = Mock(_finished=True)
+        with (
+            patch.object(self.asset_bar_op, "asset_bar_operator", newer),
+            patch.object(
+                self.asset_bar_op.BlenderKitAssetBarOperator,
+                "instances",
+                [older, finished, newer],
+            ),
+            patch.object(search.ui_bgl, "path_to_gpu_texture"),
+            patch.object(search, "get_search_results", return_value=[]),
+        ):
+            search.handle_thumbnail_download_task(self._task())
+        older.update_image.assert_called_once_with("a")
+        newer.update_image.assert_called_once_with("a")
+        finished.update_image.assert_not_called()
+
+    def test_no_asset_bar_is_fine(self):
+        with (
+            patch.object(self.asset_bar_op, "asset_bar_operator", None),
+            patch.object(self.asset_bar_op.BlenderKitAssetBarOperator, "instances", []),
+            patch.object(search.ui_bgl, "path_to_gpu_texture"),
+            patch.object(search, "get_search_results", return_value=[]),
+        ):
+            search.handle_thumbnail_download_task(self._task("full"))
+        self.assertTrue(global_vars.DATA["images available"]["C:/nowhere/a.png"])

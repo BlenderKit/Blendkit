@@ -185,15 +185,70 @@ def get_report_url(port: Optional[str] = None) -> str:
     return f"http://127.0.0.1:{port}/{vapi}/report"
 
 
+# --- Report acknowledgements ---
+# The Client keeps finished/error tasks and re-sends them until the add-on acks
+# them (``ack_task_ids`` in the /report request), so a report response we fail
+# to read (timeout while the Client or Blender is busy) loses nothing. Older
+# Clients ignore the field and keep deleting tasks as soon as they are sent.
+# Shared between the main thread (queues acks after receiving tasks) and the
+# optional poll worker (sends them), hence the lock.
+_ACK_SKIPPED_TASK_TYPES = {"client_status", "settings"}  # synthesized per report
+MAX_PENDING_ACKS = 5000
+_ack_lock = threading.Lock()
+_pending_acks: dict[str, None] = {}  # insertion-ordered set of task IDs
+
+
+def queue_report_acks(tasks: list) -> None:
+    """Remember finished/error tasks received from the Client so they are acked."""
+    with _ack_lock:
+        for task in tasks:
+            if task.get("status") not in ("finished", "error"):
+                continue
+            if task.get("task_type") in _ACK_SKIPPED_TASK_TYPES:
+                continue
+            task_id = task.get("task_id")
+            if task_id:
+                _pending_acks[task_id] = None
+        # Bound memory if acks never get through; the Client drops unacked
+        # tasks on its own after a while, so old acks are useless anyway.
+        while len(_pending_acks) > MAX_PENDING_ACKS:
+            del _pending_acks[next(iter(_pending_acks))]
+
+
+def with_report_acks(data: dict) -> tuple[dict, list[str]]:
+    """Return a copy of report request data carrying the pending acks.
+
+    Always sets ``ack_task_ids`` (possibly empty): its presence tells the Client
+    this add-on acks tasks. Returns the data and the IDs sent, to be passed to
+    confirm_report_acks() once the request succeeded.
+    """
+    with _ack_lock:
+        acks = list(_pending_acks)
+    data = dict(data)
+    data["ack_task_ids"] = acks
+    return data, acks
+
+
+def confirm_report_acks(sent: list[str]) -> None:
+    """Forget acks the Client has received (the request carrying them succeeded)."""
+    if not sent:
+        return
+    with _ack_lock:
+        for task_id in sent:
+            _pending_acks.pop(task_id, None)
+
+
 def get_reports(app_id: int):
     """Get reports for all tasks of app_id Blender instance at once.
     If few last calls failed, then try to get reports also from other than default ports.
     """
-    data = build_report_data(app_id)
+    data, sent_acks = with_report_acks(build_report_data(app_id))
 
     # on 10, there is second Blendkit-Client start
     if global_vars.CLIENT_FAILED_REPORTS < 10:
-        return request_report(get_report_url(), data)
+        report = request_report(get_report_url(), data)
+        confirm_report_acks(sent_acks)
+        return report
 
     last_exception = None
     for port in global_vars.CLIENT_PORTS:
@@ -204,6 +259,7 @@ def get_reports(app_id: int):
                 f"Got reports from Blendkit-Client on port {port}, setting it as default for this instance"
             )
             reorder_ports(port)
+            confirm_report_acks(sent_acks)
             return report
         except Exception as e:
             bk_logger.debug(
