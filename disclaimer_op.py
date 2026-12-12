@@ -230,6 +230,9 @@ class BlenderKitDisclaimerOperator(BL_UI_OT_draw_operator):
             self.finish()
 
     def finish(self):
+        # finish() can run twice (fadeout, then cancel on quit); count it once.
+        if self._finished:
+            return
         super().finish()
         global active_disclaimers
         active_disclaimers -= 1
