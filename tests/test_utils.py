@@ -12,7 +12,7 @@ import bpy
 # "blenderkit" is unreliable when several blenderkit* add-ons are enabled.
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
-from . import utils
+from . import datas, utils
 
 
 class AddonBlenderCompatibilityTestCase(unittest.TestCase):
@@ -374,6 +374,31 @@ class TestAvailableRenderEngines(unittest.TestCase):
             mock_bpy.app.version = (5, 0, 0)
             result = utils.available_render_engines(None, None)
         self.assertEqual(result, [("CYCLES", "Cycles", "Blender Cycles")])
+
+
+class TestProfileHasFullPlan(unittest.TestCase):
+    """Full assets are downloadable with any non-free plan (#2407)."""
+
+    def _check(self, profile):
+        with mock.patch.object(utils.global_vars, "BKIT_PROFILE", profile):
+            return utils.profile_has_full_plan()
+
+    def test_no_profile(self):
+        self.assertFalse(self._check(None))
+
+    def test_free_plan(self):
+        profile = datas.MineProfile(currentPlanName="Free", hasFreePlan=True)
+        self.assertFalse(self._check(profile))
+
+    def test_non_free_plans(self):
+        for name in ("Full", "Full (promotion)", "Business", "Test"):
+            with self.subTest(plan=name):
+                profile = datas.MineProfile(currentPlanName=name, hasFreePlan=False)
+                self.assertTrue(self._check(profile))
+
+    def test_has_free_plan_missing(self):
+        profile = datas.MineProfile(currentPlanName="Full", hasFreePlan=None)
+        self.assertFalse(self._check(profile))
 
 
 class TestFeatureFlagGuards(unittest.TestCase):

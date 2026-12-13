@@ -1761,12 +1761,15 @@ def user_logged_in() -> bool:
 def profile_has_full_plan() -> bool:
     """The currently logged-in profile has Full plan access. Please note that not all validators
     have the Full plan, so it is better to combine this with profile_is_validator().
+
+    Any non-free plan (Full, Full (promotion), Business, ...) grants access, same as
+    on the server, so we rely on hasFreePlan instead of matching the plan name.
+    None (missing in API response) is treated as no access.
     """
-    if global_vars.BKIT_PROFILE is None:
+    profile = global_vars.BKIT_PROFILE
+    if profile is None:
         return False
-    if global_vars.BKIT_PROFILE.currentPlanName == "Full":
-        return True
-    return False
+    return profile.hasFreePlan is False
 
 
 def profile_is_validator() -> bool:
