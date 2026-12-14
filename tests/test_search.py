@@ -30,7 +30,7 @@ import bpy
 # "blenderkit" is unreliable when several blenderkit* add-ons are enabled.
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
-from . import client_tasks, datas, global_vars, search
+from . import addon_variants, client_tasks, datas, global_vars, search
 
 
 class TestPreviewImageDependencies(unittest.TestCase):
@@ -227,6 +227,10 @@ class TestAddonVariantSearch(unittest.TestCase):
                     self.assertFalse(parent["canDownload"])
                     self.assertEqual(parent["verificationStatus"], "uploaded")
                     self.assertNotIn("tooltip_data", parent)
+                    # Asset detail has no canDownload; validators and owners may download.
+                    self.assertTrue(
+                        addon_variants.resolve_variant(parent, "paid")["canDownload"]
+                    )
                     owner = types.SimpleNamespace(
                         open_mini_asset_bar=Mock(),
                         select_mini_variant=Mock(),
@@ -242,6 +246,37 @@ class TestAddonVariantSearch(unittest.TestCase):
                     self.assertEqual(
                         [asset["id"] for asset in picker_assets], ["free", "paid"]
                     )
+
+    def test_asset_detail_variants_keep_search_can_download(self):
+        parent = {
+            "id": "parent",
+            "assetType": "addon",
+            "structure": "variant_parent",
+            "variants": [
+                {"id": "paid", "canDownload": False, "canDownloadError": "Is for sale"}
+            ],
+        }
+        context = Mock()
+        context.preferences.addons = {
+            search.__package__: Mock(preferences=Mock(api_key="test-key"))
+        }
+        response = Mock()
+        response.json.return_value = {
+            "id": "parent",
+            "variants": [{"id": "paid"}, {"id": "draft"}],
+        }
+        with (
+            patch.object(search.bpy, "context", context),
+            patch.object(search.utils, "profile_is_validator", return_value=False),
+            patch.object(search.utils, "user_is_owner", return_value=True),
+            patch.object(search.utils, "get_headers", return_value={}),
+            patch.object(search.client_lib, "blocking_request", return_value=response),
+        ):
+            search.restore_addon_variant_metadata([parent])
+        paid, draft = parent["variants"]
+        self.assertFalse(paid["canDownload"])
+        self.assertEqual(paid["canDownloadError"], "Is for sale")
+        self.assertTrue(draft["canDownload"])
 
     def test_unprivileged_parent_does_not_request_asset_detail(self):
         parent = {

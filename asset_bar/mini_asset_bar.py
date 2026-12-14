@@ -165,6 +165,7 @@ class MiniAssetBar:
         self.on_hover_exit = on_hover_exit
         self.hovered_button = None
         self.on_select = on_select
+        self.pressed_button = None
         self.on_context = on_context
         self.offset = 0
         # With an anchor (the hovered parent tile) the bar opens as a vertical
@@ -301,7 +302,8 @@ class MiniAssetBar:
         return left <= mouse_x <= left + width and top <= mouse_y <= top + height
 
     def select(self, widget):
-        self.on_select(widget.asset_data)
+        # Act on release: a dialog opened mid-click (on press) closes again at once.
+        self.pressed_button = widget
 
     def refresh_thumbnails(self):
         for button in self.buttons:
@@ -324,4 +326,8 @@ class MiniAssetBar:
         for button in self.buttons:
             if button.handle_event(event):
                 break
+        if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+            pressed, self.pressed_button = self.pressed_button, None
+            if pressed is not None and pressed is self.hovered_button:
+                self.on_select(pressed.asset_data)
         return "HANDLED"

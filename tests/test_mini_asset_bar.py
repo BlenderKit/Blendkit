@@ -341,6 +341,30 @@ class TestMiniAssetBarEvents(unittest.TestCase):
         mini.on_hover_exit.assert_called_once_with(second)
         self.assertIsNone(mini.hovered_button)
 
+    def test_tile_selects_on_release_over_same_tile(self):
+        tile = SimpleNamespace(asset_data={"id": "free"}, handle_event=Mock())
+        other = SimpleNamespace(asset_data={"id": "pro"}, handle_event=Mock())
+        mini = SimpleNamespace(
+            buttons=[], on_select=Mock(), pressed_button=None, hovered_button=tile
+        )
+        press = SimpleNamespace(type="LEFTMOUSE", value="PRESS")
+        release = SimpleNamespace(type="LEFTMOUSE", value="RELEASE")
+
+        # A dialog opened on press closes at once, so pressing alone selects nothing.
+        MiniAssetBar.select(mini, tile)
+        mini.on_select.assert_not_called()
+        MiniAssetBar.handle_event(mini, release)
+        mini.on_select.assert_called_once_with({"id": "free"})
+
+        # Releasing over another tile (or none) does not select.
+        mini.on_select.reset_mock()
+        MiniAssetBar.select(mini, tile)
+        mini.hovered_button = other
+        MiniAssetBar.handle_event(mini, press)
+        MiniAssetBar.handle_event(mini, release)
+        mini.on_select.assert_not_called()
+        self.assertIsNone(mini.pressed_button)
+
     def test_wheel_scroll_stays_within_collection(self):
         mini = SimpleNamespace(
             rect=(0, 0, 316, 332, 3, 2), offset=0, assets=list(range(20)), buttons=[]
