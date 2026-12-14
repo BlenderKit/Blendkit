@@ -495,6 +495,21 @@ def restore_addon_variant_metadata(assets):
                 or not isinstance(detail.get("variants"), list)
             ):
                 raise ValueError("Asset detail has invalid variant metadata")
+            # Asset detail carries no canDownload: keep search's answer, and
+            # allow the rest, as the server lets validators and owners download.
+            known = {
+                variant.get("id"): variant
+                for variant in parent.get("variants") or []
+                if "canDownload" in variant
+            }
+            for variant in detail["variants"]:
+                if "canDownload" not in variant:
+                    previous = known.get(variant.get("id"))
+                    variant["canDownload"] = (
+                        previous["canDownload"] if previous else True
+                    )
+                    if previous and "canDownloadError" in previous:
+                        variant["canDownloadError"] = previous["canDownloadError"]
             parent["variants"] = detail["variants"]
             parent.pop("tooltip_data", None)
         except (RequestException, ValueError) as exc:
