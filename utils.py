@@ -847,6 +847,7 @@ def get_preferences_as_dict():
         "assetbar_follows_cursor": user_preferences.assetbar_follows_cursor,
         "proxor_enabled": user_preferences.proxor_enabled,
         "rating_nudge_enabled": user_preferences.rating_nudge_enabled,
+        "collection_click": user_preferences.collection_click,
         "comments_order": user_preferences.comments_order,
         # NETWORK
         "client_port": user_preferences.client_port,
@@ -1811,7 +1812,7 @@ def asset_from_newer_blender_version(asset_data, blender_version=None):
     # addons don't have a blender version, so we return False
     if asset_data["assetType"] == "addon":
         return False, ""
-    if asset_data["assetType"] == "author":
+    if asset_data["assetType"] in ("author", "collection"):
         return False, ""
     asset_ver = asset_data["sourceAppVersion"].split(".")
     if blender_version is None:

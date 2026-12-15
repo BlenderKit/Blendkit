@@ -122,6 +122,27 @@ INVALID_TOKENS = {
 last_time_overlay_panel_active = 0.0
 
 
+def draw_collections_buttons(layout: bpy.types.UILayout) -> None:
+    """Draw buttons that show the user's collections in the asset bar.
+
+    Args:
+        layout: Layout to draw into.
+    """
+    if not utils.user_logged_in():
+        return
+    row = layout.row(align=True)
+    op = row.operator(
+        "wm.blenderkit_show_collections",
+        text="Bookmarked collections",
+        icon="OUTLINER_COLLECTION",
+    )
+    op.scope = "bookmarked"
+    op = row.operator(
+        "wm.blenderkit_show_collections", text="Mine", icon="OUTLINER_COLLECTION"
+    )
+    op.scope = "mine"
+
+
 def set_overlay_panel_active():
     """Record the time a BlenderKit popup/panel/popover was last drawn.
 
@@ -743,6 +764,7 @@ def draw_common_filters(layout: UILayout, ui_props: "BlenderKitUIProps"):
     row = layout.row()
     row.prop(ui_props, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS")
     row.prop(ui_props, "own_only", icon="USER")
+    draw_collections_buttons(layout)
     if ui_props.own_only:
         layout.prop(ui_props, "own_verification_status", text="Status", icon="LOCKED")
     layout.prop(ui_props, "free_only")
@@ -1302,7 +1324,7 @@ def draw_rating_asset(self, context, layout, index=0):
 
     col = layout.box()
 
-    directory = paths.get_temp_dir(f"{self.asset_data['assetType']}_search")
+    directory = paths.get_thumbnail_dir(self.asset_data)
     tpath = os.path.join(directory, self.asset_data["thumbnail_small"])
     for image in bpy.data.images:
         if image.filepath == tpath:
@@ -2056,6 +2078,7 @@ class VIEW3D_PT_blenderkit_advanced_model_search(Panel):
         row = layout.row()
         row.prop(ui_props, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS")
         row.prop(ui_props, "own_only", icon="USER")
+        draw_collections_buttons(layout)
         if ui_props.own_only:
             layout.prop(
                 ui_props, "own_verification_status", text="Status", icon="LOCKED"
@@ -2148,6 +2171,7 @@ class VIEW3D_PT_blenderkit_advanced_material_search(Panel):
         row = layout.row()
         row.prop(ui_props, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS")
         row.prop(ui_props, "own_only", icon="USER")
+        draw_collections_buttons(layout)
         if ui_props.own_only:
             layout.prop(
                 ui_props, "own_verification_status", text="Status", icon="LOCKED"
@@ -5192,6 +5216,7 @@ class NodegroupDropDialog(bpy.types.Operator):
 
     # Store the parameters needed for the download
     asset_search_index: IntProperty(default=-1)  # type: ignore[valid-type]
+    asset_base_id: StringProperty(default="")  # type: ignore[valid-type]
     target_object_name: StringProperty(default="")  # type: ignore[valid-type]
     snapped_location: FloatVectorProperty(size=3)  # type: ignore[valid-type]
     snapped_rotation: FloatVectorProperty(size=3)  # type: ignore[valid-type]
@@ -5234,9 +5259,12 @@ class NodegroupDropDialog(bpy.types.Operator):
 
         # Get asset data for display
         sr = search.get_search_results()
-        if self.asset_search_index >= 0 and self.asset_search_index < len(sr):
+        asset_data = None
+        if self.asset_base_id:
+            asset_data = search.get_known_asset(self.asset_base_id)
+        elif self.asset_search_index >= 0 and self.asset_search_index < len(sr):
             asset_data = sr[self.asset_search_index]
-
+        if asset_data is not None:
             col = layout.column(align=True)
             col.label(text=f"Adding nodegroup: {asset_data['displayName']}")
 
@@ -5335,6 +5363,7 @@ class NodegroupDropDialog(bpy.types.Operator):
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
                 asset_index=self.asset_search_index,
+                asset_base_id=self.asset_base_id,
                 node_x=self.node_x,
                 node_y=self.node_y,
                 target_object=target_object,
@@ -5346,6 +5375,7 @@ class NodegroupDropDialog(bpy.types.Operator):
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
                 asset_index=self.asset_search_index,
+                asset_base_id=self.asset_base_id,
                 model_location=self.snapped_location,
                 model_rotation=self.snapped_rotation,
                 target_object=target_object,

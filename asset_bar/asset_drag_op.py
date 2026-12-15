@@ -130,7 +130,7 @@ def draw_callback_dragging(
             img = self._faux_img
         else:
             # load mini thumbnail of a file and store in the previews collection
-            directory = paths.get_temp_dir(f"{self.asset_data['assetType']}_search")
+            directory = paths.get_thumbnail_dir(self.asset_data)
             thumbnail_path = os.path.join(directory, self.asset_data["thumbnail_small"])
             img = self._faux_img = image_utils.IMG(
                 name=self.iname, filepath=thumbnail_path
@@ -868,9 +868,28 @@ class AssetDragOperator(bpy.types.Operator):
     bl_label = "Blendkit asset drag drop"
 
     asset_search_index: IntProperty(name="Active Index", default=0)  # type: ignore
+    asset_base_id: StringProperty(  # type: ignore
+        name="Asset Base Id",
+        description="Asset shown outside of the search results, used instead of the index",
+        default="",
+    )
 
     object_name = None
     active_operator_id = None
+
+    def asset_source(self, index_name: str = "asset_index") -> dict:
+        """Keyword arguments that tell another operator which asset is dragged.
+
+        Args:
+            index_name: Name of the receiving operator's search index property.
+
+        Returns:
+            The search index, or index -1 and the asset base id for an asset
+            shown outside of the search results.
+        """
+        if self.asset_base_id:
+            return {index_name: -1, "asset_base_id": self.asset_base_id}
+        return {index_name: self.asset_search_index}
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -1074,7 +1093,7 @@ class AssetDragOperator(bpy.types.Operator):
             if "particle_plants" in self.asset_data["tags"]:
                 bpy.ops.object.blenderkit_particles_drop(
                     "INVOKE_DEFAULT",
-                    asset_search_index=self.asset_search_index,
+                    **self.asset_source("asset_search_index"),
                     model_location=self.snapped_location,
                     model_rotation=self.snapped_rotation,
                     target_object=self.object_name or "",
@@ -1084,7 +1103,7 @@ class AssetDragOperator(bpy.types.Operator):
                 # context.temp_override(), so the download is triggered in the area/window where it was dropped
                 bpy.ops.scene.blenderkit_download(
                     "EXEC_DEFAULT",
-                    asset_index=self.asset_search_index,
+                    **self.asset_source(),
                     model_location=self.snapped_location,
                     model_rotation=self.snapped_rotation,
                     parent=parent,
@@ -1165,7 +1184,7 @@ class AssetDragOperator(bpy.types.Operator):
                 )
                 bpy.ops.scene.blenderkit_download(
                     "EXEC_DEFAULT",
-                    asset_index=self.asset_search_index,
+                    **self.asset_source(),
                     model_location=loc,
                     model_rotation=rotation,
                     target_object=target_object,
@@ -1200,7 +1219,7 @@ class AssetDragOperator(bpy.types.Operator):
                 if target_object_name:
                     bpy.ops.wm.blenderkit_nodegroup_drop_dialog(
                         "INVOKE_DEFAULT",
-                        asset_search_index=self.asset_search_index,
+                        **self.asset_source("asset_search_index"),
                         target_object_name=target_object_name,
                         snapped_location=target_location,
                         snapped_rotation=target_rotation,
@@ -1208,7 +1227,7 @@ class AssetDragOperator(bpy.types.Operator):
                 else:
                     bpy.ops.wm.blenderkit_nodegroup_drop_dialog(
                         "INVOKE_DEFAULT",
-                        asset_search_index=self.asset_search_index,
+                        **self.asset_source("asset_search_index"),
                         target_object_name=target_object_name,
                         add_mode="NODE",
                         snapped_location=target_location,
@@ -1218,7 +1237,7 @@ class AssetDragOperator(bpy.types.Operator):
                 # For non-geometry nodegroups, use regular download
                 bpy.ops.scene.blenderkit_download(
                     "EXEC_DEFAULT",
-                    asset_index=self.asset_search_index,
+                    **self.asset_source(),
                     model_location=self.snapped_location,
                     model_rotation=self.snapped_rotation,
                 )
@@ -1262,7 +1281,7 @@ class AssetDragOperator(bpy.types.Operator):
             # Download the asset with the target collection or parent
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
-                asset_index=self.asset_search_index,
+                **self.asset_source(),
                 model_location=self.snapped_location,
                 model_rotation=self.snapped_rotation,
                 parent=parent,
@@ -1305,7 +1324,7 @@ class AssetDragOperator(bpy.types.Operator):
             # Download the material
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
-                asset_index=self.asset_search_index,
+                **self.asset_source(),
                 model_location=loc,
                 model_rotation=rotation,
                 target_object=target_object,
@@ -1338,7 +1357,7 @@ class AssetDragOperator(bpy.types.Operator):
             # call out wm operator
             bpy.ops.wm.blenderkit_nodegroup_drop_dialog(
                 "INVOKE_DEFAULT",
-                asset_search_index=self.asset_search_index,
+                **self.asset_source("asset_search_index"),
                 target_object_name=target_object,
                 add_mode="MODIFIER",
             )
@@ -1402,7 +1421,7 @@ class AssetDragOperator(bpy.types.Operator):
         # Download the material
         bpy.ops.scene.blenderkit_download(
             "EXEC_DEFAULT",
-            asset_index=self.asset_search_index,
+            **self.asset_source(),
             model_location=(0, 0, 0),
             model_rotation=(0, 0, 0),
             target_object=active_object.name,
@@ -1456,7 +1475,7 @@ class AssetDragOperator(bpy.types.Operator):
                     # Show dialog to choose how to add the geometry nodegroup
                     bpy.ops.wm.blenderkit_nodegroup_drop_dialog(
                         "INVOKE_DEFAULT",
-                        asset_search_index=self.asset_search_index,
+                        **self.asset_source("asset_search_index"),
                         target_object_name=active_object.name,
                         snapped_location=(0, 0, 0),  # Not used for node editor
                         snapped_rotation=(0, 0, 0),  # Not used for node editor
@@ -1567,7 +1586,7 @@ class AssetDragOperator(bpy.types.Operator):
             # Download the nodegroup with correct positioning
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
-                asset_index=self.asset_search_index,
+                **self.asset_source(),
                 node_x=node_pos[0],
                 node_y=node_pos[1],
             )
@@ -1580,7 +1599,7 @@ class AssetDragOperator(bpy.types.Operator):
         if self.asset_data["assetType"] == "hdr":
             bpy.ops.scene.blenderkit_download(
                 "INVOKE_DEFAULT",
-                asset_index=self.asset_search_index,
+                **self.asset_source(),
                 invoke_resolution=True,
                 use_resolution_operator=True,
                 max_resolution=self.asset_data.get("max_resolution", 0),
@@ -1589,14 +1608,14 @@ class AssetDragOperator(bpy.types.Operator):
         if self.asset_data["assetType"] == "scene":
             bpy.ops.scene.blenderkit_download(
                 "INVOKE_DEFAULT",
-                asset_index=self.asset_search_index,
+                **self.asset_source(),
                 invoke_resolution=False,
                 invoke_scene_settings=True,
             )
 
         if self.asset_data["assetType"] == "brush":
             bpy.ops.scene.blenderkit_download(
-                asset_index=self.asset_search_index,
+                **self.asset_source(),
             )
 
         if self.asset_data["assetType"] == "addon":
@@ -2139,9 +2158,18 @@ class AssetDragOperator(bpy.types.Operator):
         self.closed_assetbar = False
         # Use the asset_search_index parameter passed to the operator, not the global ui_props.active_index
         # This is critical for multi-window support where active_index is shared across windows
-        self.asset_data = dict(sr[self.asset_search_index])
+        if self.asset_base_id:
+            known_asset = search.get_known_asset(self.asset_base_id)
+            if known_asset is None:
+                ui_props.dragging = False
+                cls.active_operator_id = None
+                return {"CANCELLED"}
+            self.asset_data = dict(known_asset)
+        else:
+            self.asset_data = dict(sr[self.asset_search_index])
         if self.asset_data.get("structure") == "variant_parent":
-            if not self.asset_data.get("selectedVariantId"):
+            # Assets outside of the search results use the default variant.
+            if not self.asset_data.get("selectedVariantId") and not self.asset_base_id:
                 ui_props.active_index = self.asset_search_index
                 bpy.ops.wm.blenderkit_asset_popup("EXEC_DEFAULT")
                 ui_props.dragging = False
@@ -2482,7 +2510,7 @@ class DownloadGizmoOperator(BL_UI_OT_draw_operator):
         self.button_close.set_image_size((button_size, button_size))
         self.button_close.set_image_position((0, 0))
 
-        directory = paths.get_temp_dir(f"{self.asset_data['assetType']}_search")
+        directory = paths.get_thumbnail_dir(self.asset_data)
         thumbnail_path = os.path.join(directory, self.asset_data["thumbnail_small"])
 
         self.image.set_image(thumbnail_path)

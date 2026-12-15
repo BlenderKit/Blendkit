@@ -34,6 +34,7 @@ from bpy.props import BoolProperty, StringProperty
 
 from .. import (
     addon_variants,
+    asset_collections,
     colors,
     comments_utils,
     global_vars,
@@ -602,6 +603,36 @@ def live_asset_bar_operators() -> list:
     return live
 
 
+def is_asset_tile(asset_data: Optional[dict]) -> bool:
+    """Return True for tiles of real assets, False for authors and collections."""
+    if not asset_data:
+        return False
+    return asset_data.get("assetType") not in ("author", asset_collections.ASSET_TYPE)
+
+
+def get_collection_tooltip_data(asset_data: dict) -> None:
+    """Build tooltip_data for a collection tile, laid out like an author's."""
+    about = []
+    if asset_data.get("ownerName"):
+        about.append(f"by {asset_data['ownerName']}")
+    if asset_data.get("description"):
+        about.append(asset_data["description"])
+    asset_data["tooltip_data"] = {
+        "aname": asset_data.get("displayName", ""),
+        "author_text": "",
+        "quality": "-",
+        "about_me": "\n".join(about),
+        "asset_count": asset_data.get("itemCount", 0),
+        "is_author": True,
+        "user_price_text": "",
+        "base_price_text": "",
+        "user_price_color": colors.WHITE,
+        "base_price_color": colors.WHITE,
+        "user_price_bg_color": colors.GRAY,
+        "base_price_bg_color": colors.GRAY,
+    }
+
+
 def get_author_tooltip_data(asset_data):
     """Build tooltip_data for an author-type search result."""
     author_id = int(asset_data.get("id", asset_data.get("author", {}).get("id", 0)))
@@ -642,6 +673,8 @@ def get_tooltip_data(asset_data):
 
     if asset_data.get("assetType") == "author":
         return get_author_tooltip_data(asset_data)
+    if asset_collections.is_collection(asset_data):
+        return get_collection_tooltip_data(asset_data)
 
     author_text = ""
     if global_vars.BKIT_AUTHORS:
@@ -866,7 +899,7 @@ def set_thumb_check(
             element.set_image_colorspace("")
         return False
 
-    directory = paths.get_temp_dir("%s_search" % asset["assetType"])
+    directory = paths.get_thumbnail_dir(asset)
     tpath = os.path.join(directory, asset[thumb_type])
 
     if element.get_image_path() == tpath:
@@ -888,6 +921,19 @@ def set_thumb_check(
     element.set_image(tpath)
     element.set_image_colorspace("")
     return loaded
+
+
+def collection_click_mode() -> str:
+    """Return how a click opens a collection: "MINI_BAR" or "SEARCH"."""
+    preferences = bpy.context.preferences.addons[_ADDON_PACKAGE].preferences
+    return getattr(preferences, "collection_click", "MINI_BAR")
+
+
+def collection_click_help() -> str:
+    """Return the tooltip hint telling what clicking a collection tile does."""
+    if collection_click_mode() == "SEARCH":
+        return "Click to show the assets of this collection"
+    return "Click to open the collection, drag its assets into the scene"
 
 
 class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
@@ -1799,8 +1845,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         sr = search.get_search_results()
         if active_asset is None and sr and 0 <= active_idx < len(sr):
             active_asset = sr[active_idx]
-        self._is_author_tooltip = (
-            active_asset is not None and active_asset.get("assetType") == "author"
+        self._is_author_tooltip = active_asset is not None and not is_asset_tile(
+            active_asset
         )
 
         if ui_props.asset_type == "HDR":
@@ -2055,7 +2101,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if not hasattr(self, "comments"):
             return
 
-        if asset_data.get("assetType") == "author":
+        if not is_asset_tile(asset_data):
             self.comments.text = ""
             return
 
@@ -3946,7 +3992,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             set_thumb_check(self.tooltip_image, asset_data, thumb_type="thumbnail")
 
         get_tooltip_data(asset_data)
-        is_author = asset_data.get("assetType") == "author"
+        is_collection = asset_collections.is_collection(asset_data)
+        is_author = asset_data.get("assetType") == "author" or is_collection
 
         if is_author:
             # --- Author-specific tooltip content ---
@@ -4004,20 +4051,22 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             self.author_about_me.text = about_text
             self.author_about_me.visible = True
 
-            # Set tooltip image to gravatar
-            author_id = int(
-                asset_data.get("id", asset_data.get("author", {}).get("id", 0))
-            )
-            author = global_vars.BKIT_AUTHORS.get(author_id)
-            if author is not None and author.gravatarImg:
-                self.tooltip_image.set_image(author.gravatarImg)
+            if is_collection:
+                # The tooltip image is the collection cover, set above.
+                self.tooltip_image_help.text = collection_click_help()
             else:
-                img_path = paths.get_addon_thumbnail_path("thumbnail_notready.jpg")
-                self.tooltip_image.set_image(img_path)
-            self.tooltip_image.set_image_colorspace("")
-
-            # Show help text
-            self.tooltip_image_help.text = "Click to search assets by this author"
+                # Set tooltip image to gravatar
+                author_id = int(
+                    asset_data.get("id", asset_data.get("author", {}).get("id", 0))
+                )
+                author = global_vars.BKIT_AUTHORS.get(author_id)
+                if author is not None and author.gravatarImg:
+                    self.tooltip_image.set_image(author.gravatarImg)
+                else:
+                    img_path = paths.get_addon_thumbnail_path("thumbnail_notready.jpg")
+                    self.tooltip_image.set_image(img_path)
+                self.tooltip_image.set_image_colorspace("")
+                self.tooltip_image_help.text = "Click to search assets by this author"
             self.tooltip_image_help.visible = True
 
             # Hide widgets that don't apply to authors
@@ -4268,7 +4317,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
         sr = search.get_search_results()
         asset_data = sr[widget.asset_index]  # + self.scroll_offset]
-        if asset_data.get("assetType") == "author":
+        if not is_asset_tile(asset_data):
             return
 
         bpy.ops.wm.blenderkit_bookmark_asset(asset_id=asset_data["id"])
@@ -4390,6 +4439,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         on_select: Callable,
         on_context: Optional[Callable] = None,
         anchor: Optional[tuple] = None,
+        on_drag: Optional[Callable] = None,
     ) -> None:
         """Open a mini asset bar overlay above the main asset bar.
 
@@ -4400,6 +4450,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             on_context: Optional callback for a right-clicked tile.
             anchor: Optional top-left of a main-bar tile; opens a vertical
                 list starting over that tile instead of a grid at the cursor.
+            on_drag: Optional callback called on press of a tile, before
+                release, to start dragging the asset; replaces on_select.
         """
         self.close_mini_asset_bar()
         if not assets:
@@ -4423,6 +4475,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             on_hover_exit=self.exit_mini_asset,
             corner_radius=ROUNDING_RADIUS,
             anchor=anchor,
+            on_drag=on_drag,
         )
         # Reuse a dim that is still fading out so moving between parents
         # continues from its current darkness instead of flickering.
@@ -4555,6 +4608,106 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             anchor=self.asset_button_anchor(widget.asset_index),
         )
 
+    def open_collection(self, asset_index: int, mode: str = "") -> None:
+        """Open the collection shown by a tile.
+
+        Args:
+            asset_index: Index of the collection tile in the search results.
+            mode: "MINI_BAR" or "SEARCH"; the preference decides when empty.
+        """
+        assets = search.get_search_results()
+        if not assets or not 0 <= asset_index < len(assets):
+            return
+        tile = assets[asset_index]
+        if not asset_collections.is_collection(tile):
+            return
+        mode = mode or collection_click_mode()
+        if mode == "SEARCH":
+            asset_collections.load_assets(
+                tile, asset_collections.show_assets_in_asset_bar
+            )
+            return
+        asset_collections.load_assets(
+            tile, partial(self.show_collection_mini_bar, asset_index)
+        )
+
+    def show_collection_mini_bar(
+        self, asset_index: int, tile: dict, assets: list
+    ) -> None:
+        """Show the assets of a collection in a mini asset bar.
+
+        Args:
+            asset_index: Index of the collection tile when it was clicked.
+            tile: Collection tile.
+            assets: Assets of the collection, in the owner's order.
+        """
+        if getattr(self, "_finished", False):
+            return
+        shown = search.get_search_results()
+        # The user may have moved on to other results while the assets loaded.
+        if not 0 <= asset_index < len(shown) or shown[asset_index] is not tile:
+            return
+        self.open_mini_asset_bar(
+            assets,
+            tile.get("displayName", ""),
+            on_select=lambda asset_data: None,
+            on_drag=self.drag_collection_asset,
+        )
+
+    def drag_collection_asset(self, asset_data: dict) -> None:
+        """Start dragging an asset from a collection mini asset bar.
+
+        Args:
+            asset_data: The asset, remembered by ``search.remember_assets``.
+        """
+        ui_props = bpy.context.window_manager.blenderkitUI
+        if ui_props.dragging:
+            return
+        self.close_mini_asset_bar(immediate=True)
+        bpy.ops.view3d.asset_drag_drop(
+            "INVOKE_DEFAULT", asset_base_id=asset_data["assetBaseId"]
+        )
+
+    def open_collection_from_badge(self, widget: Any) -> None:
+        """Open the collection whose item-count badge was clicked.
+
+        Args:
+            widget: The badge, carrying ``asset_index`` of its tile.
+        """
+        self.open_collection(widget.asset_index)
+
+    def style_collection_button(
+        self, asset_button: Any, asset_data: dict, thumb_loaded: bool
+    ) -> None:
+        """Give a collection tile its border and item-count badge.
+
+        Args:
+            asset_button: Asset-bar button showing the tile.
+            asset_data: Collection tile data.
+            thumb_loaded: Whether the cover is shown already.
+        """
+        asset_button.background_border_thickness = 3.0
+        asset_button.background_corner_radius = 12.0
+        asset_button.image_corner_radius = 12.0
+        asset_button.background_padding = [-1.0, -1.0]
+        asset_button.background_border = True
+        asset_button.background_border_color = colors.COLLECTION_ORANGE
+        asset_button.use_rounded_background = True
+        asset_button.image_padding = asset_button.background_border_thickness
+
+        count = asset_data.get("itemCount", 0)
+        badge = asset_button.author_button
+        badge.visible = thumb_loaded
+        badge._variant_badge = True
+        badge.set_image(None)
+        badge.text = str(count)
+        badge.text_size = max(10, int(self.icon_size * 0.65))
+        badge.bg_color = (0.08, 0.08, 0.08, 0.9)
+        badge.set_mouse_down(self.open_collection_from_badge)
+        badge.tooltip_text = f"{count} asset{'s' if count != 1 else ''}"
+        badge.set_mouse_enter(self.show_badge_tooltip)
+        badge.set_mouse_exit(self.hide_badge_tooltip)
+
     def drag_drop_asset(self, widget):
         """Start drag and drop operation for the asset linked to this button."""
         now = time.time()
@@ -4576,6 +4729,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 return
             if asset_data.get("assetType") == "author":
                 self.search_by_author(search_index)
+                return
+            if asset_collections.is_collection(asset_data):
+                self.open_collection(search_index)
                 return
             if asset_data.get("structure") == "variant_parent":
                 self.show_variant_picker(SimpleNamespace(asset_index=search_index))
@@ -4646,7 +4802,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if self.active_index > -1:
             _sr = search.get_search_results()
             if _sr and self.active_index < len(_sr):
-                _is_author_active = _sr[self.active_index].get("assetType") == "author"
+                _is_author_active = not is_asset_tile(_sr[self.active_index])
 
         # Shortcut: Search by author
         if event.type == "A":
@@ -4866,6 +5022,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                     return
                 if sr[search_index].get("assetType") == "author":
                     return
+                if asset_collections.is_collection(sr[search_index]):
+                    asset_collections.show_menu(sr[search_index])
+                    return
                 self.active_index = search_index
                 ui_props = bpy.context.window_manager.blenderkitUI
                 ui_props.active_index = search_index
@@ -4912,7 +5071,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if asset_index >= len(sr):
             return
         asset_data = sr[asset_index]
-        if asset_data.get("assetType") == "author":
+        if not is_asset_tile(asset_data):
             bookmark_button.visible = False
             return
         if asset_data.get("placeholder") or "id" not in asset_data:
@@ -4961,7 +5120,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
     def update_validation_icon(self, asset_button, asset_data: dict):
         """Update the validation icon for each button in asset bar."""
-        if asset_data.get("assetType") == "author":
+        if not is_asset_tile(asset_data):
             asset_button.validation_icon.visible = False
             return
         if utils.profile_is_validator():
@@ -5108,6 +5267,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                     asset_button.image_padding = (
                         asset_button.background_border_thickness
                     )
+                elif asset_collections.is_collection(asset_data):
+                    self.style_collection_button(asset_button, asset_data, thumb_loaded)
                 else:
                     asset_button.background_border = False
                     asset_button.background_border_color = None

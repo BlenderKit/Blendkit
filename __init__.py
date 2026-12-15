@@ -105,6 +105,7 @@ if "bpy" in locals():
     resolutions = reload(resolutions)
     search_price = reload(search_price)
     search = reload(search)
+    asset_collections = reload(asset_collections)
     tasks_queue = reload(tasks_queue)
     thumbnail_queue = reload(thumbnail_queue)
     ui = reload(ui)
@@ -153,6 +154,7 @@ else:
     from .asset_bar import layout
     from .asset_bar import asset_bar_op
     from .asset_bar import asset_drag_op
+    from . import asset_collections
     from . import asset_inspector
     from . import autothumb
     from . import bg_blender
@@ -2649,6 +2651,25 @@ In this case you should also set path to your system CA bundle containing proxy'
         update=utils.save_prefs,
     )
 
+    collection_click: EnumProperty(
+        name="Open collections",
+        items=(
+            (
+                "MINI_BAR",
+                "In mini asset bar",
+                "Clicking a collection shows its assets in a mini asset bar, from which they can be dragged into the scene",
+            ),
+            (
+                "SEARCH",
+                "As asset bar results",
+                "Clicking a collection shows its assets as results in the asset bar",
+            ),
+        ),
+        description="What happens when you click a collection in the asset bar",
+        default="MINI_BAR",
+        update=utils.save_prefs,
+    )
+
     experimental_features: BoolProperty(
         name="Enable experimental features",
         description="Enable experimental features of Blendkit, such as the Authors tab",
@@ -2886,6 +2907,7 @@ In this case you should also set path to your system CA bundle containing proxy'
         if assetbar_settings is not None:
             assetbar_settings.prop(self, "thumb_size")
             assetbar_settings.prop(self, "trackpad_scroll_sensitivity")
+            assetbar_settings.prop(self, "collection_click")
 
         performance_settings = draw_section("show_performance_settings", "Performance")
         if performance_settings is not None:
@@ -3107,6 +3129,7 @@ def register():
     bkit_oauth.register()
     tasks_queue.register()
     asset_bar_op.register()
+    asset_collections.register()
     asset_drag_op.register()
     disclaimer_op.register()
     warning_dialog.register()
@@ -3157,6 +3180,7 @@ def unregister():
     bkit_oauth.unregister()
     tasks_queue.unregister()
     asset_bar_op.unregister()
+    asset_collections.unregister()
     asset_drag_op.unregister()
     disclaimer_op.unregister()
     warning_dialog.unregister()

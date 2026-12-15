@@ -152,6 +152,12 @@ def load_preferences_from_JSON():
     user_preferences.rating_nudge_enabled = prefs.get(
         "rating_nudge_enabled", user_preferences.rating_nudge_enabled
     )
+    try:
+        user_preferences.collection_click = prefs.get(
+            "collection_click", user_preferences.collection_click
+        )
+    except Exception as e:
+        print(f"Failed to load collection_click: {e}")
 
     # NETWORK
     user_preferences.client_port = prefs.get(

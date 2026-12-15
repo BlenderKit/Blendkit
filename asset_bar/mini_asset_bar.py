@@ -141,6 +141,7 @@ class MiniAssetBar:
         on_hover_exit=None,
         corner_radius=20,
         anchor=None,
+        on_drag=None,
     ):
         self.context = context
         self.assets = list(assets)
@@ -165,6 +166,8 @@ class MiniAssetBar:
         self.on_hover_exit = on_hover_exit
         self.hovered_button = None
         self.on_select = on_select
+        # Called on press, so a tile can be dragged out of the bar.
+        self.on_drag = on_drag
         self.pressed_button = None
         self.on_context = on_context
         self.offset = 0
@@ -228,7 +231,7 @@ class MiniAssetBar:
             button.set_image_size((self.thumbnail_size, self.thumbnail_size))
             button.set_image_position((padding, padding))
             self.set_thumbnail(button, asset)
-            button.set_mouse_down(self.select)
+            button.set_mouse_down(self.start_drag if self.on_drag else self.select)
             button.set_mouse_enter(self.hover)
             button.set_mouse_exit(self.exit_hover)
             if self.on_context:
@@ -304,6 +307,9 @@ class MiniAssetBar:
     def select(self, widget):
         # Act on release: a dialog opened mid-click (on press) closes again at once.
         self.pressed_button = widget
+
+    def start_drag(self, widget):
+        self.on_drag(widget.asset_data)
 
     def refresh_thumbnails(self):
         for button in self.buttons:

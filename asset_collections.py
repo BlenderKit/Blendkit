@@ -1,0 +1,761 @@
+"""Asset collections in the asset bar.
+
+A collection is a list of assets curated by its owner. Collections the user
+bookmarked on the website, or owns, are shown as tiles in the asset bar. A
+tile opens the collection's assets either in a mini asset bar, where they can
+be dragged into the scene, or as results in the asset bar
+(``preferences.collection_click``).
+
+Server API (``/api/v1/collections/``):
+
+- ``?scope=bookmarked|mine`` lists collections.
+- ``<uuid>/preview/`` returns the first assets, used for the tile cover.
+- ``<uuid>/items/`` returns the assets in the owner's order.
+- ``<uuid>/bookmark/`` adds (PUT) or removes (DELETE) a bookmark.
+- Search with ``collection:<uuid>`` returns the collection's assets with full
+  asset data, which drag and drop and download need.
+"""
+
+import logging
+import os
+import threading
+import urllib.parse
+from typing import Any, Callable, Optional
+
+import bpy
+
+from . import (
+    client_lib,
+    client_tasks,
+    datas,
+    global_vars,
+    paths,
+    reports,
+    search,
+    tasks_queue,
+    ui_bgl,
+    utils,
+)
+
+
+bk_logger = logging.getLogger(__name__)
+
+ASSET_TYPE = "collection"
+SCOPES = ("bookmarked", "mine")
+SCOPE_LABELS = {"bookmarked": "Bookmarked collections", "mine": "My collections"}
+LIST_PAGE_SIZE = 100
+ITEMS_PAGE_SIZE = 100
+# The server keeps at most this many assets in a collection.
+MAX_ITEMS = 500
+COVERS_DIR = f"{ASSET_TYPE}_search"
+ASSETS_DIR = f"{ASSET_TYPE}_assets_search"
+
+# Collection tiles by collection uuid.
+tiles: dict[str, dict] = {}
+# Loading state of the listing that is being fetched.
+listing: dict[str, Any] = {}
+# Loading state of the assets of each opened collection, by collection uuid.
+loads: dict[str, dict] = {}
+# Search task id -> uuid of the collection whose assets it searches.
+search_task_collections: dict[str, str] = {}
+
+ReadyCallback = Callable[[dict, list[dict]], None]
+
+
+def collections_url(path: str = "") -> str:
+    """Return the URL of a collections API endpoint.
+
+    Args:
+        path: Path and query under ``/collections/``.
+
+    Returns:
+        Absolute URL.
+    """
+    return f"{paths.BLENDKIT_API}/collections/{path}"
+
+
+def _same_server_url(next_url: str, path: str) -> str:
+    """Rebuild a paginated ``next`` URL on the configured server.
+
+    The server may report another scheme behind a proxy, so only the query
+    of ``next_url`` is kept.
+
+    Args:
+        next_url: The ``next`` link from a paginated response.
+        path: Endpoint path under ``/collections/``.
+
+    Returns:
+        URL of the next page.
+    """
+    query = urllib.parse.urlparse(next_url).query
+    return collections_url(f"{path}?{query}")
+
+
+def _request(url: str, method: str = "GET", error: str = "") -> None:
+    client_lib.nonblocking_request(
+        url,
+        method,
+        messages={"error": error or "Collections request failed", "success": ""},
+    )
+
+
+def _endpoint(url: str) -> Optional[tuple[str, str]]:
+    """Split a collections API URL into the collection uuid and the action.
+
+    Args:
+        url: Request URL.
+
+    Returns:
+        ``(uuid, action)``; uuid is empty for the listing. None for URLs that
+        are not collections API requests.
+    """
+    marker = "/api/v1/collections/"
+    url_path = urllib.parse.urlparse(url).path
+    if marker not in url_path:
+        return None
+    parts = [part for part in url_path.split(marker, 1)[1].split("/") if part]
+    if not parts:
+        return "", "list"
+    return parts[0], parts[1] if len(parts) > 1 else "detail"
+
+
+# -----------------------------------------------------------------------------
+# Tiles
+# -----------------------------------------------------------------------------
+
+
+def make_tile(collection: dict) -> dict:
+    """Build asset-bar tile data for a collection from the collections API.
+
+    The tile carries the fields the asset bar expects of a search result.
+
+    Args:
+        collection: A collection as returned by the collections API.
+
+    Returns:
+        Tile data with ``assetType`` "collection".
+    """
+    uuid = str(collection.get("uuid", ""))
+    title = collection.get("title") or "Untitled collection"
+    previous = tiles.get(uuid, {})
+    tile = {
+        "assetType": ASSET_TYPE,
+        "id": uuid,
+        "assetBaseId": uuid,
+        "name": title,
+        "displayName": title,
+        "description": collection.get("description", ""),
+        # Shows the loading thumbnail until the cover is downloaded.
+        "thumbnail_small": previous.get("thumbnail_small", f"{uuid}.pending"),
+        "thumbnail": previous.get("thumbnail", f"{uuid}.pending"),
+        "downloaded": 0,
+        "available_resolutions": [],
+        "max_resolution": 0,
+        "filesSize": 0,
+        "dictParameters": {},
+        "files": [],
+        "verificationStatus": "validated",
+        "canDownload": False,
+        "isFree": True,
+        "score": 0,
+        "ratingsCount": {},
+        "ratingsAverage": {},
+        "author": {
+            "id": str(collection.get("ownerId", "")),
+            "fullName": collection.get("ownerName", ""),
+        },
+        "ownerName": collection.get("ownerName", ""),
+        "itemCount": collection.get("itemCount", 0),
+        "visibility": collection.get("visibility", ""),
+        "canEdit": collection.get("canEdit", False),
+    }
+    tiles[uuid] = tile
+    return tile
+
+
+def is_collection(asset_data: Optional[dict]) -> bool:
+    """Return True for asset-bar data of a collection tile."""
+    return bool(asset_data) and asset_data.get("assetType") == ASSET_TYPE
+
+
+def tile_tooltip(tile: dict) -> str:
+    """Return the tooltip text of a collection tile."""
+    count = tile.get("itemCount", 0)
+    lines = [f"{count} asset{'s' if count != 1 else ''}"]
+    if tile.get("ownerName"):
+        lines.append(f"by {tile['ownerName']}")
+    if tile.get("description"):
+        lines.append(tile["description"])
+    return "\n".join(lines)
+
+
+# -----------------------------------------------------------------------------
+# Listing
+# -----------------------------------------------------------------------------
+
+
+def show_collections(scope: str = "bookmarked") -> None:
+    """Fetch the user's collections and show them as tiles in the asset bar.
+
+    Args:
+        scope: "bookmarked" for collections bookmarked on the website, "mine"
+            for the user's own collections.
+
+    Raises:
+        ValueError: For an unknown scope.
+    """
+    if scope not in SCOPES:
+        raise ValueError(f"Unknown collections scope: {scope}")
+    if not utils.user_logged_in():
+        reports.add_report("Log in to see your collections.", type="ERROR")
+        return
+    listing.clear()
+    listing.update({"scope": scope, "collections": []})
+    # Collections may have changed on the website since they were opened.
+    loads.clear()
+    _request(
+        collections_url(f"?scope={scope}&page_size={LIST_PAGE_SIZE}"),
+        error="Could not load collections",
+    )
+    reports.add_report("Loading collections...")
+
+
+def _handle_list(task: client_tasks.Task) -> None:
+    if not listing:
+        return
+    result = task.result if isinstance(task.result, dict) else {}
+    listing["collections"].extend(result.get("results") or [])
+    next_url = result.get("next")
+    if next_url:
+        _request(_same_server_url(next_url, ""), error="Could not load collections")
+        return
+
+    scope = listing["scope"]
+    shown = [make_tile(collection) for collection in listing["collections"]]
+    listing.clear()
+    if not shown:
+        reports.add_report(f"No {SCOPE_LABELS[scope].lower()} found.")
+    show_tiles(shown, SCOPE_LABELS[scope])
+    for tile in shown:
+        if str(tile["thumbnail_small"]).endswith(".pending"):
+            _request(
+                collections_url(f"{tile['id']}/preview/"),
+                error="Could not load collection preview",
+            )
+
+
+def show_tiles(shown: list[dict], tab_name: str) -> None:
+    """Show collection tiles as a new step of the active asset-bar tab.
+
+    Args:
+        shown: Collection tiles from ``make_tile``.
+        tab_name: Name shown on the asset-bar tab.
+    """
+    history_step = search.append_history_step(
+        search_keywords="",
+        search_results=shown,
+        search_results_orig={"results": [], "count": len(shown)},
+    )
+    history_step["tab_name"] = tab_name
+    search.update_tab_name(search.get_active_tab(), history_step)
+    _open_asset_bar()
+
+
+def _open_asset_bar() -> None:
+    from .asset_bar import asset_bar_op
+
+    ui_props = bpy.context.window_manager.blenderkitUI  # type: ignore[attr-defined]
+    if not ui_props.assetbar_on:
+        bpy.ops.view3d.run_assetbar_fix_context(keep_running=True, do_search=False)  # type: ignore[attr-defined]
+    for operator in asset_bar_op.live_asset_bar_operators():
+        try:
+            operator.scroll_offset = 0
+            operator.update_buttons()
+        except ReferenceError:
+            continue
+
+
+# -----------------------------------------------------------------------------
+# Covers
+# -----------------------------------------------------------------------------
+
+
+def _handle_preview(uuid: str, task: client_tasks.Task) -> None:
+    tile = tiles.get(uuid)
+    if tile is None:
+        return
+    result = task.result if isinstance(task.result, dict) else {}
+    urls = [
+        asset.get("thumbnailUrl")
+        for asset in result.get("assets") or []
+        if asset.get("thumbnailUrl")
+    ]
+    if not urls:
+        _cover_ready(uuid, f"{uuid}.none", "", False)
+        return
+    url = urls[0]
+    extension = os.path.splitext(urllib.parse.urlparse(url).path)[1] or ".jpg"
+    filename = f"{uuid}{extension}"
+    filepath = os.path.join(paths.get_temp_dir(COVERS_DIR), filename)
+    if os.path.isfile(filepath):
+        _cover_ready(uuid, filename, filepath, True)
+        return
+
+    def download() -> None:
+        try:
+            response = client_lib.blocking_file_download(url, filepath, "")
+            ok = response.status_code == 200 and os.path.isfile(filepath)
+        except Exception as e:
+            bk_logger.warning("Collection cover download failed: %s", e)
+            ok = False
+        tasks_queue.add_task((_cover_ready, (uuid, filename, filepath, ok)))
+
+    threading.Thread(target=download, daemon=True).start()
+
+
+def _cover_ready(uuid: str, filename: str, filepath: str, ok: bool) -> None:
+    from .asset_bar import asset_bar_op
+
+    tile = tiles.get(uuid)
+    if tile is None:
+        return
+    tile["thumbnail_small"] = filename
+    tile["thumbnail"] = filename
+    path = os.path.join(paths.get_temp_dir(COVERS_DIR), filename)
+    global_vars.DATA["images available"][path] = ok
+    if ok:
+        ui_bgl.path_to_gpu_texture(filepath)
+    for operator in asset_bar_op.live_asset_bar_operators():
+        try:
+            operator.update_image(uuid)
+        except ReferenceError:
+            continue
+
+
+# -----------------------------------------------------------------------------
+# Collection assets
+# -----------------------------------------------------------------------------
+
+
+def load_assets(tile: dict, on_ready: ReadyCallback) -> None:
+    """Load the assets of a collection, then call ``on_ready``.
+
+    Assets come from a search, which has the full asset data and downloads the
+    thumbnails, and are sorted in the owner's order from the items endpoint.
+
+    Args:
+        tile: Collection tile from ``make_tile``.
+        on_ready: Called with the tile and the sorted assets once loaded.
+    """
+    uuid = tile["id"]
+    state = loads.get(uuid)
+    if state is not None and state["done"]:
+        on_ready(tile, state["assets"])
+        return
+    if state is not None:
+        state["callbacks"] = [on_ready]
+        return
+    loads[uuid] = {
+        "assets": [],
+        "positions": None,
+        "item_positions": {},
+        "searching": True,
+        "done": False,
+        "callbacks": [on_ready],
+    }
+    _search_assets(uuid)
+    _request(
+        collections_url(f"{uuid}/items/?page_size={ITEMS_PAGE_SIZE}"),
+        error="Could not load collection",
+    )
+    reports.add_report(f"Opening {tile['displayName']}...")
+
+
+def _search_assets(uuid: str, next_url: str = "") -> None:
+    page_size = search.MAX_PAGE_SIZE
+    blender_version = utils.get_blender_version()
+    scene_uuid = utils.get_scene_id()
+    urlquery = next_url or search.query_to_url(
+        {"collection": uuid},
+        utils.get_addon_version(),
+        blender_version,
+        scene_uuid,
+        page_size,
+    )
+    search_data = datas.SearchData(
+        PREFS=utils.get_preferences(),
+        tempdir=paths.get_temp_dir(ASSETS_DIR),
+        urlquery=urlquery,
+        asset_type=ASSET_TYPE,
+        scene_uuid=scene_uuid,
+        get_next=bool(next_url),
+        page_size=page_size,
+        blender_version=blender_version,
+        is_validator=utils.profile_is_validator(),
+        history_id="",
+        search_order_by="default",
+    )
+    response = client_lib.asset_search(search_data)
+    search_task_collections[response["task_id"]] = uuid
+
+
+def owns_search_task(task_id: str) -> bool:
+    """Return True when the search task loads the assets of a collection."""
+    return task_id in search_task_collections
+
+
+def handle_search_task(task: client_tasks.Task) -> None:
+    """Collect a page of a collection's assets.
+
+    Args:
+        task: Search task started by ``load_assets``.
+    """
+    if task.status not in ("finished", "error"):
+        return
+    uuid = search_task_collections.pop(task.task_id, "")
+    state = loads.get(uuid)
+    if state is None:
+        return
+    if task.status == "error":
+        _fail(uuid, task.message)
+        return
+
+    results = task.result.get("results") or []
+    search.restore_addon_variant_metadata(results)
+    thumbnail_dir = paths.get_temp_dir(ASSETS_DIR)
+    for result in results:
+        asset_data = search.parse_result(result)
+        if not asset_data:
+            continue
+        asset_data["thumbnail_dir"] = thumbnail_dir
+        state["assets"].append(asset_data)
+
+    next_url = task.result.get("next")
+    if next_url and len(state["assets"]) < MAX_ITEMS:
+        _search_assets(uuid, next_url)
+        return
+    state["searching"] = False
+    _finish(uuid)
+
+
+def _handle_items(uuid: str, task: client_tasks.Task) -> None:
+    state = loads.get(uuid)
+    if state is None:
+        return
+    result = task.result if isinstance(task.result, dict) else {}
+    for item in result.get("results") or []:
+        state["item_positions"][str(item.get("assetUuid"))] = item.get("position", 0)
+    next_url = result.get("next")
+    if next_url:
+        _request(
+            _same_server_url(next_url, f"{uuid}/items/"),
+            error="Could not load collection",
+        )
+        return
+    state["positions"] = state.pop("item_positions")
+    _finish(uuid)
+
+
+def sort_assets(assets: list[dict], positions: dict[str, int]) -> list[dict]:
+    """Sort assets in the owner's order; unknown assets keep their order at the end.
+
+    Args:
+        assets: Parsed assets.
+        positions: Asset base id -> position in the collection.
+
+    Returns:
+        A new sorted list.
+    """
+    last = len(positions)
+    indexed = list(enumerate(assets))
+    indexed.sort(
+        key=lambda pair: (positions.get(pair[1].get("assetBaseId"), last), pair[0])
+    )
+    return [asset for _, asset in indexed]
+
+
+def _finish(uuid: str) -> None:
+    state = loads.get(uuid)
+    tile = tiles.get(uuid)
+    if state is None or tile is None:
+        return
+    if state["searching"] or state["positions"] is None:
+        return
+    state["assets"] = sort_assets(state["assets"], state["positions"])
+    state["done"] = True
+    search.remember_assets(state["assets"])
+    callbacks, state["callbacks"] = state["callbacks"], []
+    if not state["assets"]:
+        reports.add_report(f"{tile['displayName']} has no assets you can see.")
+        return
+    for callback in callbacks:
+        callback(tile, state["assets"])
+
+
+def _fail(uuid: str, message: str) -> None:
+    loads.pop(uuid, None)
+    bk_logger.warning("Loading collection %s failed: %s", uuid, message)
+    reports.add_report(message or "Could not load collection", type="ERROR")
+
+
+# -----------------------------------------------------------------------------
+# Opening a collection as asset-bar results
+# -----------------------------------------------------------------------------
+
+
+def show_assets_in_asset_bar(tile: dict, assets: list[dict]) -> None:
+    """Show a collection's assets as results of the active asset-bar tab.
+
+    The collection becomes an active filter, so new searches made from the
+    results stay within the collection.
+
+    Args:
+        tile: Collection tile.
+        assets: Sorted assets of the collection.
+    """
+    search.set_active_filter(
+        term=ASSET_TYPE, value=tile["id"], label=tile["displayName"], origin="data"
+    )
+    history_step = search.append_history_step(
+        search_keywords="",
+        search_results=list(assets),
+        search_results_orig={"results": [], "count": len(assets)},
+    )
+    history_step["tab_name"] = tile["displayName"]
+    search.update_tab_name(search.get_active_tab(), history_step)
+    _open_asset_bar()
+
+
+# -----------------------------------------------------------------------------
+# Bookmarks
+# -----------------------------------------------------------------------------
+
+
+def set_bookmark(uuid: str, bookmarked: bool) -> None:
+    """Bookmark a public collection, or remove the bookmark of a collection.
+
+    Args:
+        uuid: Collection uuid.
+        bookmarked: True to bookmark, False to remove the bookmark.
+    """
+    _request(
+        collections_url(f"{uuid}/bookmark/"),
+        "PUT" if bookmarked else "DELETE",
+        error="Could not change collection bookmark",
+    )
+    if bookmarked:
+        return
+    # Drop the tile from the shown bookmarked collections.
+    history_step = search.get_active_history_step()
+    results = history_step.get("search_results", [])
+    if any(result.get("id") == uuid and is_collection(result) for result in results):
+        history_step["search_results"] = [
+            result
+            for result in results
+            if not (result.get("id") == uuid and is_collection(result))
+        ]
+        _open_asset_bar()
+
+
+# -----------------------------------------------------------------------------
+# Task routing
+# -----------------------------------------------------------------------------
+
+
+def handle_request_task(task: client_tasks.Task) -> bool:
+    """Handle a finished nonblocking request made by this module.
+
+    Args:
+        task: Task of type ``wrappers/nonblocking_request``.
+
+    Returns:
+        True when the task belonged to a collections request.
+    """
+    data = task.data if isinstance(task.data, dict) else {}
+    endpoint = _endpoint(data.get("url", ""))
+    if endpoint is None:
+        return False
+    if task.status not in ("finished", "error"):
+        return True
+    uuid, action = endpoint
+    if task.status == "error":
+        bk_logger.warning("Collections request failed: %s", task.message)
+        if action == "list":
+            listing.clear()
+            reports.add_report(task.message, type="ERROR")
+        elif action == "items":
+            _fail(uuid, task.message)
+        elif action == "bookmark":
+            reports.add_report(task.message, type="ERROR")
+        elif action == "preview":
+            _cover_ready(uuid, f"{uuid}.none", "", False)
+        return True
+
+    if action == "list":
+        _handle_list(task)
+    elif action == "preview":
+        _handle_preview(uuid, task)
+    elif action == "items":
+        _handle_items(uuid, task)
+    elif action == "bookmark":
+        method = str(data.get("method", "")).upper()
+        reports.add_report(
+            "Collection bookmarked"
+            if method == "PUT"
+            else "Collection bookmark removed"
+        )
+    return True
+
+
+# -----------------------------------------------------------------------------
+# Operators and menu
+# -----------------------------------------------------------------------------
+
+# Tile the collection menu was opened for.
+menu_tile: dict = {}
+
+
+def collection_page_url(uuid: str) -> str:
+    """Return the website page of a collection."""
+    return f"{global_vars.SERVER}/collections/{uuid}/"
+
+
+def show_menu(tile: dict) -> None:
+    """Open the context menu of a collection tile.
+
+    Args:
+        tile: Collection tile that was right-clicked.
+    """
+    menu_tile.clear()
+    menu_tile.update(tile)
+    bpy.ops.wm.call_menu(name=BLENDERKIT_MT_collection_menu.bl_idname)
+
+
+class BLENDERKIT_OT_show_collections(bpy.types.Operator):
+    """Show your collections in the asset bar"""
+
+    bl_idname = "wm.blenderkit_show_collections"
+    bl_label = "Show collections"
+    bl_options = {"REGISTER", "INTERNAL"}
+
+    scope: bpy.props.EnumProperty(  # type: ignore[valid-type]
+        name="Collections",
+        items=(
+            ("bookmarked", "Bookmarked", "Collections you bookmarked on the website"),
+            ("mine", "Mine", "Collections you created"),
+        ),
+        default="bookmarked",
+    )
+
+    def execute(self, context):
+        show_collections(self.scope)
+        return {"FINISHED"}
+
+
+class BLENDERKIT_OT_open_collection(bpy.types.Operator):
+    """Open a collection shown in the asset bar"""
+
+    bl_idname = "wm.blenderkit_open_collection"
+    bl_label = "Open collection"
+    bl_options = {"REGISTER", "INTERNAL"}
+
+    collection_id: bpy.props.StringProperty()  # type: ignore[valid-type]
+    mode: bpy.props.EnumProperty(  # type: ignore[valid-type]
+        items=(
+            ("MINI_BAR", "In mini asset bar", "Show the assets in a mini asset bar"),
+            ("SEARCH", "As asset bar results", "Show the assets as results"),
+        ),
+        default="MINI_BAR",
+    )
+
+    def execute(self, context):
+        from .asset_bar import asset_bar_op
+
+        tile = tiles.get(self.collection_id)
+        if tile is None:
+            return {"CANCELLED"}
+        if self.mode == "SEARCH":
+            load_assets(tile, show_assets_in_asset_bar)
+            return {"FINISHED"}
+        operator = asset_bar_op.asset_bar_operator
+        if operator is None:
+            return {"CANCELLED"}
+        results = search.get_search_results()
+        for index, result in enumerate(results):
+            if result is tile:
+                operator.open_collection(index, mode="MINI_BAR")
+                return {"FINISHED"}
+        return {"CANCELLED"}
+
+
+class BLENDERKIT_OT_collection_bookmark(bpy.types.Operator):
+    """Bookmark a collection, or remove its bookmark"""
+
+    bl_idname = "wm.blenderkit_collection_bookmark"
+    bl_label = "Collection bookmark"
+    bl_options = {"REGISTER", "INTERNAL"}
+
+    collection_id: bpy.props.StringProperty()  # type: ignore[valid-type]
+    bookmarked: bpy.props.BoolProperty(default=False)  # type: ignore[valid-type]
+
+    def execute(self, context):
+        if not self.collection_id:
+            return {"CANCELLED"}
+        set_bookmark(self.collection_id, self.bookmarked)
+        return {"FINISHED"}
+
+
+class BLENDERKIT_MT_collection_menu(bpy.types.Menu):
+    bl_idname = "BLENDERKIT_MT_collection_menu"
+    bl_label = "Collection"
+
+    def draw(self, context):
+        layout = self.layout
+        uuid = menu_tile.get("id", "")
+        if not uuid:
+            return
+        layout.label(text=menu_tile.get("displayName", ""))
+        op = layout.operator(
+            BLENDERKIT_OT_open_collection.bl_idname,
+            text="Open in mini asset bar",
+            icon="SEQ_STRIP_DUPLICATE",
+        )
+        op.collection_id = uuid
+        op.mode = "MINI_BAR"
+        op = layout.operator(
+            BLENDERKIT_OT_open_collection.bl_idname,
+            text="Show as asset bar results",
+            icon="VIEWZOOM",
+        )
+        op.collection_id = uuid
+        op.mode = "SEARCH"
+        layout.separator()
+        layout.operator(
+            "wm.url_open", text="View collection online", icon="URL"
+        ).url = collection_page_url(uuid)
+        if not menu_tile.get("canEdit"):
+            op = layout.operator(
+                BLENDERKIT_OT_collection_bookmark.bl_idname,
+                text="Remove bookmark",
+                icon="BOOKMARKS",
+            )
+            op.collection_id = uuid
+            op.bookmarked = False
+
+
+classes = (
+    BLENDERKIT_OT_show_collections,
+    BLENDERKIT_OT_open_collection,
+    BLENDERKIT_OT_collection_bookmark,
+    BLENDERKIT_MT_collection_menu,
+)
+
+
+def register() -> None:
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+
+def unregister() -> None:
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)

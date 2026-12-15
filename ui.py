@@ -260,6 +260,11 @@ class ParticlesDropDialog(bpy.types.Operator):
         description="Index of the asset in asset bar",
         default=0,
     )
+    asset_base_id: StringProperty(  # type: ignore[valid-type]
+        name="Asset base id",
+        description="Asset shown outside of the search results",
+        default="",
+    )
 
     model_location: FloatVectorProperty(name="Location", default=(0, 0, 0))  # type: ignore[valid-type]
 
@@ -300,6 +305,7 @@ class ParticlesDropDialog(bpy.types.Operator):
         op = row.operator("scene.blenderkit_download", text="Append as plane")
         op.tooltip = "Append particles as stored in the asset file.\n You can link the particles to your target object manually"
         op.asset_index = self.asset_search_index
+        op.asset_base_id = self.asset_base_id
         op.model_location = self.model_location
         op.model_rotation = self.model_rotation
         op.target_object = ""
@@ -311,6 +317,7 @@ class ParticlesDropDialog(bpy.types.Operator):
             "Append and adjust particles counts automatically to the target object."
         )
         op.asset_index = self.asset_search_index
+        op.asset_base_id = self.asset_base_id
         op.model_location = self.model_location
         op.model_rotation = self.model_rotation
         op.target_object = self.target_object

@@ -1157,7 +1157,7 @@ def recover_thumbnails_from_disk(min_age: float = 1.0) -> int:
         if asset.get("placeholder") or asset.get("assetType") == "author":
             continue
         asset_base_id = asset.get("assetBaseId", "")
-        directory = paths.get_temp_dir("%s_search" % asset.get("assetType", ""))
+        directory = paths.get_thumbnail_dir(asset)
         for thumb_key, thumbnail_type in _RECOVERABLE_THUMBNAILS.items():
             filename = asset.get(thumb_key, "")
             if not filename:
@@ -2877,7 +2877,7 @@ def update_tab_name(active_tab, history_step=None):
     author_name = None
     active_filters = ui_state.get("active_filters", [])
     for flt in active_filters:
-        if flt.get("term") == "author_id":
+        if flt.get("term") in ("author_id", "collection"):
             author_name = flt.get("label")
             break
 
@@ -2885,7 +2885,10 @@ def update_tab_name(active_tab, history_step=None):
         ui_state.get("search_props", {}).get("search_category", "").strip()
     )
     asset_type = ui_state.get("ui_props", {}).get("asset_type", "").strip()
-    if author_name is not None:
+    if history_step.get("tab_name"):
+        # Steps not made by a search (e.g. collections) name themselves.
+        tab_name = history_step["tab_name"]
+    elif author_name is not None:
         tab_name = author_name
     elif search_keywords:
         # Use search keywords for tab name
@@ -3155,6 +3158,41 @@ def get_search_results() -> list[dict]:
     """Get search results from the active history step."""
     history_step = get_active_history_step()
     return history_step.get("search_results", [])
+
+
+# Assets shown outside of the search results (e.g. in a mini asset bar), so
+# drag and drop or download can find their data by asset base id.
+known_assets: dict[str, dict] = {}
+
+
+def remember_assets(assets: list[dict]) -> None:
+    """Remember parsed assets shown outside of the search results.
+
+    Args:
+        assets: Parsed asset data, as returned by ``parse_result``.
+    """
+    for asset in assets:
+        asset_base_id = asset.get("assetBaseId")
+        if asset_base_id:
+            known_assets[asset_base_id] = asset
+
+
+def get_known_asset(asset_base_id: str) -> Optional[dict]:
+    """Return asset data remembered by ``remember_assets`` or in search results.
+
+    Args:
+        asset_base_id: Asset base id of the asset.
+
+    Returns:
+        The asset data, or None when the asset is not known.
+    """
+    asset = known_assets.get(asset_base_id)
+    if asset is not None:
+        return asset
+    for asset in get_search_results():
+        if asset.get("assetBaseId") == asset_base_id:
+            return asset
+    return None
 
 
 def get_active_tab():

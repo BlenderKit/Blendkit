@@ -241,6 +241,25 @@ dirs_exist_dict = {}  # cache these results since this is used very often
 
 # this causes the function to fail if user deletes the directory while blender is running,
 # but comes back when blender is restarted.
+def get_thumbnail_dir(asset_data: dict) -> str:
+    """Return the directory holding an asset's downloaded thumbnails.
+
+    Search thumbnails go to the temp dir of the asset type that was searched.
+    Results of a search across several asset types carry the directory they
+    were downloaded to in ``thumbnail_dir``.
+
+    Args:
+        asset_data: Parsed asset data from search results.
+
+    Returns:
+        Absolute path of the thumbnail directory.
+    """
+    thumbnail_dir = asset_data.get("thumbnail_dir")
+    if thumbnail_dir:
+        return thumbnail_dir
+    return get_temp_dir(f"{asset_data.get('assetType', '')}_search")
+
+
 def get_temp_dir(subdir=None):
     user_preferences = bpy.context.preferences.addons[__package__].preferences
     # first try cached results
