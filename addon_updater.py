@@ -26,6 +26,7 @@ __version__ = "1.1.1"
 
 import errno
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -45,7 +46,7 @@ import addon_utils
 # Blender imports, used in limited cases.
 import bpy
 
-from . import tasks_queue
+from . import global_vars, tasks_queue
 
 
 bk_logger = logging.getLogger(__name__)
@@ -56,6 +57,46 @@ if TYPE_CHECKING:
         """Receive the updated module name and an optional error message."""
 
         def __call__(self, module_name: str, res: Optional[str] = None) -> None: ...
+
+
+def ssl_verification_disabled() -> bool:
+    """Return True if the user turned off SSL verification in preferences."""
+    prefs = global_vars.PREFS if isinstance(global_vars.PREFS, dict) else {}
+    return prefs.get("ssl_context", "ENABLED") == "DISABLED"
+
+
+def create_ssl_context() -> ssl.SSLContext:
+    """Build the SSL context for updater requests from add-on preferences.
+
+    Certificates are verified unless the user disabled SSL Verification.
+    Besides the system store, certifi bundled with Blender and the user's
+    trusted CA certificates file are loaded when available.
+    """
+    if ssl_verification_disabled():
+        bk_logger.warning(
+            "SSL verification is disabled in preferences, update download is insecure"
+        )
+        return ssl._create_unverified_context()  # nosec B323 - user's explicit choice
+
+    context = ssl.create_default_context()
+    try:
+        import certifi
+
+        context.load_verify_locations(cafile=certifi.where())
+    except Exception as e:
+        bk_logger.debug("certifi CA bundle not loaded: %s", e)
+
+    prefs = global_vars.PREFS if isinstance(global_vars.PREFS, dict) else {}
+    ca_certs = prefs.get("trusted_ca_certs", "")
+    if ca_certs:
+        try:
+            context.load_verify_locations(cafile=ca_certs)
+        except Exception as e:
+            bk_logger.warning(
+                "Failed to load trusted CA certificates %s: %s", ca_certs, e
+            )
+    return context
+
 
 # -----------------------------------------------------------------------------
 # The main class
@@ -118,6 +159,7 @@ class SingletonUpdater:
         self._update_link = None
         self._update_version = None
         self._source_zip = None
+        self._link_sha256: dict[str, str] = {}
         self._check_thread = None
         self._select_link = None
         self.skip_tag = None
@@ -698,12 +740,7 @@ class SingletonUpdater:
     def get_raw(self, url):
         """All API calls to base url."""
         request = urllib.request.Request(url)
-        try:
-            context = ssl._create_unverified_context()
-        except Exception:
-            # Some blender packaged python versions don't have this, largely
-            # useful for local network setups otherwise minimal impact.
-            context = None
+        context = create_ssl_context()
 
         # Setup private request headers if appropriate.
         if self._engine.token is not None:
@@ -717,10 +754,7 @@ class SingletonUpdater:
 
         # Run the request.
         try:
-            if context:
-                result = urllib.request.urlopen(request, context=context)
-            else:
-                result = urllib.request.urlopen(request)
+            result = urllib.request.urlopen(request, context=context)
         except urllib.error.HTTPError as e:
             if str(e.code) == "403":
                 self._error = "HTTP error (access denied)"
@@ -803,7 +837,7 @@ class SingletonUpdater:
         self.print_verbose("Starting download update zip")
         try:
             request = urllib.request.Request(url)
-            context = ssl._create_unverified_context()
+            context = create_ssl_context()
 
             # Setup private token if appropriate.
             if self._engine.token is not None:
@@ -818,6 +852,8 @@ class SingletonUpdater:
             self.url_retrieve(
                 urllib.request.urlopen(request, context=context), self._source_zip
             )
+            if not self.verify_download(url, self._source_zip):
+                return False
             # Add additional checks on file size being non-zero.
             self.print_verbose("Successfully downloaded update zip")
             return True
@@ -828,6 +864,50 @@ class SingletonUpdater:
             bk_logger.error("Error: %s", e)
             self.print_trace()
             return False
+
+    def expected_sha256(self, link: Optional[str]) -> Optional[str]:
+        """Return the SHA-256 published by GitHub for a release asset link."""
+        if not link:
+            return None
+        for tag in self._tags or []:
+            if not isinstance(tag, dict):
+                continue
+            for asset in tag.get("assets") or []:
+                if asset.get("browser_download_url") != link:
+                    continue
+                digest = asset.get("digest") or ""
+                if digest.lower().startswith("sha256:"):
+                    sha256 = digest.split(":", 1)[1].lower()
+                    self._link_sha256[link] = sha256
+                    return sha256
+        return self._link_sha256.get(link)
+
+    def verify_download(self, url: str, filepath: str) -> bool:
+        """Compare the downloaded file with the SHA-256 published for it."""
+        expected = self.expected_sha256(url)
+        if not expected:
+            bk_logger.warning("No SHA-256 published for %s, skipping check", url)
+            return True
+
+        sha256 = hashlib.sha256()
+        with open(filepath, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                sha256.update(chunk)
+        actual = sha256.hexdigest()
+        if actual == expected:
+            self.print_verbose("SHA-256 of the downloaded update verified")
+            return True
+
+        bk_logger.error(
+            "SHA-256 mismatch for %s: expected %s, got %s", url, expected, actual
+        )
+        try:
+            os.remove(filepath)
+        except OSError:
+            self.print_trace()
+        self._error = "Update aborted, downloaded file is corrupted"
+        self._error_msg = "SHA-256 checksum mismatch"
+        return False
 
     def create_backup(self):
         """Save a backup of the current installed addon prior to an update."""
@@ -1254,6 +1334,9 @@ class SingletonUpdater:
             self._update_ready = True
             self._update_link = self._json["version_text"]["link"]
             self._update_version = str(self._json["version_text"]["version"])
+            cached_sha256 = self._json["version_text"].get("sha256")
+            if self._update_link and cached_sha256:
+                self._link_sha256[self._update_link] = cached_sha256
             # Cached update.
             callback(True)
             return
@@ -1608,6 +1691,9 @@ class SingletonUpdater:
                 self._json["update_ready"] = True
                 self._json["version_text"]["link"] = self._update_link
                 self._json["version_text"]["version"] = self._update_version
+                sha256 = self.expected_sha256(self._update_link)
+                if sha256:
+                    self._json["version_text"]["sha256"] = sha256
             else:
                 self._json["update_ready"] = False
                 self._json["version_text"] = dict()
