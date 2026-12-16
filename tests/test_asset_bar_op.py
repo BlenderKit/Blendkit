@@ -2273,3 +2273,46 @@ class TestAssetBarRowLimit(unittest.TestCase):
         dummy = SimpleNamespace(wcount=0)
         limit = asset_bar_op.BlenderKitAssetBarOperator._get_row_limit(dummy)
         self.assertEqual(limit, asset_bar_op.ASSETBAR_MAX_VISIBLE_ASSETS)
+
+
+class _IndicatorWidget(SimpleNamespace):
+    def set_location(self, x, y):
+        self.x, self.y = x, y
+
+
+class TestScrollIndicator(unittest.TestCase):
+    def thumb_x(self, scroll_offset, scroll_phase):
+        operator = SimpleNamespace(
+            scroll_indicator_track=_IndicatorWidget(),
+            scroll_indicator_thumb=_IndicatorWidget(),
+            button_size=100,
+            wcount=10,
+            hcount=1,
+            bar_width=1020,
+            base_bar_height=120,
+            assetbar_margin=10,
+            scroll_offset=scroll_offset,
+            scroll_phase=scroll_phase,
+            panel=None,
+        )
+        results = [{}] * 100
+        with (
+            patch.object(
+                asset_bar_op.search,
+                "get_active_history_step",
+                return_value={"search_results_orig": {"count": 100}},
+            ),
+            patch.object(
+                asset_bar_op.search, "get_search_results", return_value=results
+            ),
+            patch.object(asset_bar_op.ui_bgl, "get_ui_scale", return_value=1.0),
+        ):
+            asset_bar_op.BlenderKitAssetBarOperator._update_scroll_indicator(operator)
+        return operator.scroll_indicator_thumb.x
+
+    def test_single_row_thumb_glides_one_slot_per_step(self):
+        # Scrolling forward one slot in quarter steps, then committing it.
+        positions = [self.thumb_x(5, phase) for phase in (0, 25, 50, 75)]
+        positions.append(self.thumb_x(6, 0))
+        self.assertEqual(positions, sorted(positions))
+        self.assertGreater(positions[-1], positions[0])

@@ -116,42 +116,100 @@ class TestEndpoints(unittest.TestCase):
 
 
 class TestListing(CollectionStateTest):
-    def test_all_pages_become_tiles_and_covers_are_requested(self):
-        asset_collections.listing.update({"scope": "bookmarked", "collections": []})
-        base = asset_collections.collections_url()
-        second = collection(uuid="11111111-2222-4333-8444-555555555555", title="B")
+    def setUp(self):
+        super().setUp()
+        self.step = {"id": "step-1"}
+        steps = {"step-1": self.step}
+        patcher = patch.object(search, "get_history_step", side_effect=steps.get)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(asset_collections, "_open_asset_bar")
+        self.open_bar = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.base = asset_collections.collections_url()
+
+    def search(self, scope="ALL", keywords="", get_next=False, logged_in=True):
+        wm = SimpleNamespace(
+            blenderkitUI=SimpleNamespace(search_keywords=keywords),
+            blenderkit_collection=SimpleNamespace(collection_scope=scope),
+        )
         with (
+            patch.object(
+                asset_collections.bpy, "context", SimpleNamespace(window_manager=wm)
+            ),
+            patch.object(
+                asset_collections.utils, "user_logged_in", return_value=logged_in
+            ),
             patch.object(asset_collections, "_request") as request,
-            patch.object(asset_collections, "show_tiles") as show,
+            patch.object(asset_collections.reports, "add_report"),
         ):
+            asset_collections.search_collections(self.step, get_next=get_next)
+        return request
+
+    def test_search_sends_scope_and_keywords(self):
+        request = self.search(scope="MINE", keywords="red chairs")
+        self.assertEqual(
+            request.call_args.args[0],
+            f"{self.base}?scope=mine&page_size=50&search=red+chairs",
+        )
+        self.assertTrue(self.step["is_searching"])
+
+    def test_own_scopes_need_login(self):
+        request = self.search(scope="BOOKMARKED", logged_in=False)
+        request.assert_not_called()
+        self.assertEqual(self.step["search_results"], [])
+        self.assertFalse(self.step["is_searching"])
+
+    def test_results_fill_the_step_and_covers_are_requested(self):
+        self.search()
+        with patch.object(asset_collections, "_request") as request:
             asset_collections.handle_request_task(
                 request_task(
-                    f"{base}?scope=bookmarked",
-                    {"results": [collection()], "next": f"{base}?page=2"},
+                    f"{self.base}?scope=all",
+                    {
+                        "results": [collection()],
+                        "count": 3,
+                        "next": f"{self.base}?page=2",
+                    },
                 )
             )
-            show.assert_not_called()
-            self.assertEqual(request.call_args.args[0], f"{base}?page=2")
-            asset_collections.handle_request_task(
-                request_task(f"{base}?page=2", {"results": [second], "next": None})
-            )
-        shown, tab_name = show.call_args.args
         self.assertEqual(
-            [tile["displayName"] for tile in shown], ["Kitchen props", "B"]
+            [tile["displayName"] for tile in self.step["search_results"]],
+            ["Kitchen props"],
         )
-        self.assertEqual(tab_name, "Bookmarked collections")
-        previews = [call.args[0] for call in request.call_args_list[1:]]
-        self.assertEqual(
-            previews,
-            [
-                f"{base}{UUID}/preview/",
-                f"{base}11111111-2222-4333-8444-555555555555/preview/",
-            ],
-        )
+        self.assertEqual(self.step["search_results_orig"]["count"], 3)
+        self.assertFalse(self.step["is_searching"])
+        self.assertEqual(request.call_args.args[0], f"{self.base}{UUID}/preview/")
         self.assertEqual(asset_collections.listing, {})
 
+    def test_next_page_replaces_placeholders(self):
+        first = asset_collections.make_tile(collection())
+        self.step["search_results"] = [first, {"placeholder": True}]
+        self.step["search_results_orig"] = {"next": f"{self.base}?page=2&scope=all"}
+        request = self.search(get_next=True)
+        self.assertEqual(request.call_args.args[0], f"{self.base}?page=2&scope=all")
+        second = collection(uuid="11111111-2222-4333-8444-555555555555", title="B")
+        with patch.object(asset_collections, "_request"):
+            asset_collections.handle_request_task(
+                request_task(f"{self.base}?page=2", {"results": [second], "next": None})
+            )
+        self.assertEqual(
+            [tile["displayName"] for tile in self.step["search_results"]],
+            ["Kitchen props", "B"],
+        )
+        self.open_bar.assert_called_once_with(reset_scroll=False)
+
+    def test_results_of_an_abandoned_search_are_dropped(self):
+        asset_collections.listing.update({"step_id": "gone", "get_next": False})
+        with patch.object(asset_collections, "_request"):
+            asset_collections.handle_request_task(
+                request_task(f"{self.base}?scope=all", {"results": [collection()]})
+            )
+        self.assertNotIn("search_results", self.step)
+        self.open_bar.assert_not_called()
+
     def test_failed_listing_is_reported(self):
-        asset_collections.listing.update({"scope": "mine", "collections": []})
+        self.search()
         task = request_task(
             asset_collections.collections_url("?scope=mine"),
             status="error",
@@ -160,11 +218,20 @@ class TestListing(CollectionStateTest):
         with patch.object(asset_collections.reports, "add_report") as report:
             self.assertTrue(asset_collections.handle_request_task(task))
         report.assert_called_once_with("Could not load collections: 401", type="ERROR")
+        self.assertEqual(self.step["search_results"], [])
+        self.assertFalse(self.step["is_searching"])
         self.assertEqual(asset_collections.listing, {})
 
     def test_unknown_scope_is_rejected(self):
         with self.assertRaises(ValueError):
             asset_collections.show_collections("everything")
+
+    def test_placeholders_are_not_collection_tiles(self):
+        self.assertFalse(
+            asset_collections.is_collection(
+                {"assetType": "collection", "placeholder": True}
+            )
+        )
 
 
 class TestCovers(CollectionStateTest):
@@ -337,6 +404,7 @@ class TestCollectionMiniBarOpening(unittest.TestCase):
             _pending_collection_mini_bar=None,
             open_mini_asset_bar=Mock(),
             drag_collection_asset=Mock(),
+            show_collection_asset_details=Mock(),
         )
         op = asset_bar_op.BlenderKitAssetBarOperator
         self.owner.open_pending = lambda: op.open_pending_collection_mini_bar(
@@ -361,6 +429,10 @@ class TestCollectionMiniBarOpening(unittest.TestCase):
         self.assertEqual(
             self.owner.open_mini_asset_bar.call_args[0][:2], (assets, "Chairs")
         )
+        options = self.owner.open_mini_asset_bar.call_args.kwargs
+        # Sold as a set: names under the tiles, no per-asset prices.
+        self.assertTrue(options["show_names"])
+        self.assertIs(options["on_context"], self.owner.show_collection_asset_details)
 
     def test_skipped_when_results_changed(self):
         with (
@@ -376,3 +448,23 @@ class TestCollectionMiniBarOpening(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCollectionAssetDetails(unittest.TestCase):
+    def test_mini_bar_stays_open_under_details(self):
+        mini = SimpleNamespace(entered=True)
+        owner = SimpleNamespace(
+            mini_asset_bar=mini,
+            close_mini_asset_bar=Mock(),
+            hide_tooltip=Mock(),
+        )
+        op = asset_bar_op.BlenderKitAssetBarOperator
+        owner.keep_mini_bar_behind_popup = lambda: op.keep_mini_bar_behind_popup(owner)
+        with patch.object(asset_bar_op, "bpy") as fake_bpy:
+            op.show_collection_asset_details(owner, {"assetBaseId": "a"})
+        fake_bpy.ops.wm.blenderkit_asset_popup.assert_called_once_with(
+            "INVOKE_DEFAULT", asset_base_id="a"
+        )
+        owner.close_mini_asset_bar.assert_not_called()
+        # Closes only once the cursor came back and left again.
+        self.assertFalse(mini.entered)

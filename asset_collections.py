@@ -42,9 +42,11 @@ from . import (
 bk_logger = logging.getLogger(__name__)
 
 ASSET_TYPE = "collection"
-SCOPES = ("bookmarked", "mine")
-SCOPE_LABELS = {"bookmarked": "Bookmarked collections", "mine": "My collections"}
-LIST_PAGE_SIZE = 100
+# ``ui_props.asset_type`` of the Collections tab of the asset bar.
+UI_ASSET_TYPE = "COLLECTION"
+# Scopes of the collection listing; "all" is every collection the user can see.
+SCOPES = ("all", "mine", "bookmarked")
+LIST_PAGE_SIZE = 50
 ITEMS_PAGE_SIZE = 100
 # The server keeps at most this many assets in a collection.
 MAX_ITEMS = 500
@@ -168,6 +170,7 @@ def make_tile(collection: dict) -> dict:
         "ownerName": collection.get("ownerName", ""),
         "itemCount": collection.get("itemCount", 0),
         "visibility": collection.get("visibility", ""),
+        "isPrivate": collection.get("visibility") == "private",
         "canEdit": collection.get("canEdit", False),
         # Paid collections: USD price, empty when free; "owned" once bought.
         "price": collection.get("price"),
@@ -179,7 +182,12 @@ def make_tile(collection: dict) -> dict:
 
 def is_collection(asset_data: Optional[dict]) -> bool:
     """Return True for asset-bar data of a collection tile."""
-    return bool(asset_data) and asset_data.get("assetType") == ASSET_TYPE
+    return (
+        bool(asset_data)
+        and asset_data.get("assetType") == ASSET_TYPE
+        # The asset bar adds placeholders of the tab's type while loading.
+        and not asset_data.get("placeholder")
+    )
 
 
 def price_label(tile: dict) -> Optional[tuple]:
@@ -220,48 +228,99 @@ def tile_tooltip(tile: dict) -> str:
 
 
 def show_collections(scope: str = "bookmarked") -> None:
-    """Fetch the user's collections and show them as tiles in the asset bar.
+    """Switch the asset bar to the Collections tab with the given scope.
 
     Args:
-        scope: "bookmarked" for collections bookmarked on the website, "mine"
-            for the user's own collections.
+        scope: "all", "mine" for the user's own collections, or "bookmarked"
+            for collections bookmarked on the website.
 
     Raises:
         ValueError: For an unknown scope.
     """
     if scope not in SCOPES:
         raise ValueError(f"Unknown collections scope: {scope}")
-    if not utils.user_logged_in():
-        reports.add_report("Log in to see your collections.", type="ERROR")
-        return
+    wm = bpy.context.window_manager
+    ui_props = wm.blenderkitUI  # type: ignore[attr-defined]
+    ui_props.search_lock = True
+    try:
+        wm.blenderkit_collection.collection_scope = scope.upper()  # type: ignore[attr-defined]
+        ui_props.asset_type = UI_ASSET_TYPE
+        ui_props.search_keywords = ""
+    finally:
+        ui_props.search_lock = False
+    search.search_update(None, bpy.context)
+
+
+def search_collections(history_step: dict, get_next: bool = False) -> None:
+    """Search collections for a history step of the Collections tab.
+
+    The search keywords match collection titles and descriptions. Results are
+    collection tiles, written into ``history_step`` like search results.
+
+    Args:
+        history_step: The history step to fill.
+        get_next: Load the next page of the step's results.
+    """
+    wm = bpy.context.window_manager
+    ui_props = wm.blenderkitUI  # type: ignore[attr-defined]
+    scope = wm.blenderkit_collection.collection_scope.lower()  # type: ignore[attr-defined]
+    if get_next:
+        next_url = (history_step.get("search_results_orig") or {}).get("next")
+        if not next_url:
+            return
+        url = _same_server_url(next_url, "")
+    else:
+        if scope != "all" and not utils.user_logged_in():
+            _fill_step(history_step, [], {"results": [], "count": 0})
+            reports.add_report("Log in to see your collections.", type="ERROR")
+            return
+        params = {"scope": scope, "page_size": LIST_PAGE_SIZE}
+        keywords = ui_props.search_keywords.strip()
+        if keywords:
+            params["search"] = keywords
+        url = collections_url("?" + urllib.parse.urlencode(params))
     listing.clear()
-    listing.update({"scope": scope, "collections": []})
-    # Collections may have changed on the website since they were opened.
-    loads.clear()
-    _request(
-        collections_url(f"?scope={scope}&page_size={LIST_PAGE_SIZE}"),
-        error="Could not load collections",
-    )
-    reports.add_report("Loading collections...")
+    listing.update({"step_id": history_step["id"], "get_next": get_next})
+    history_step["is_searching"] = True
+    _request(url, error="Could not load collections")
+
+
+def _fill_step(history_step: dict, shown: list[dict], orig: dict) -> None:
+    history_step["search_results"] = shown
+    history_step["search_results_orig"] = orig
+    history_step["is_searching"] = False
+    history_step.pop("search_failed", None)
 
 
 def _handle_list(task: client_tasks.Task) -> None:
     if not listing:
         return
-    result = task.result if isinstance(task.result, dict) else {}
-    listing["collections"].extend(result.get("results") or [])
-    next_url = result.get("next")
-    if next_url:
-        _request(_same_server_url(next_url, ""), error="Could not load collections")
-        return
-
-    scope = listing["scope"]
-    shown = [make_tile(collection) for collection in listing["collections"]]
+    history_step = search.get_history_step(listing["step_id"])
+    get_next = listing["get_next"]
     listing.clear()
+    if history_step is None:
+        return  # the user moved on to another search
+    result = task.result if isinstance(task.result, dict) else {}
+    tiles_found = [make_tile(c) for c in result.get("results") or []]
+    shown = []
+    if get_next:
+        # Drop the placeholders the asset bar added while the page loaded.
+        previous = history_step.get("search_results") or []
+        shown = [tile for tile in previous if not tile.get("placeholder")]
+    shown.extend(tiles_found)
+    _fill_step(
+        history_step,
+        shown,
+        {
+            "results": [],
+            "count": result.get("count", len(shown)),
+            "next": result.get("next"),
+        },
+    )
     if not shown:
-        reports.add_report(f"No {SCOPE_LABELS[scope].lower()} found.")
-    show_tiles(shown, SCOPE_LABELS[scope])
-    for tile in shown:
+        reports.add_report("No collections found.")
+    _open_asset_bar(reset_scroll=not get_next)
+    for tile in tiles_found:
         if str(tile["thumbnail_small"]).endswith(".pending"):
             _request(
                 collections_url(f"{tile['id']}/preview/"),
@@ -269,24 +328,7 @@ def _handle_list(task: client_tasks.Task) -> None:
             )
 
 
-def show_tiles(shown: list[dict], tab_name: str) -> None:
-    """Show collection tiles as a new step of the active asset-bar tab.
-
-    Args:
-        shown: Collection tiles from ``make_tile``.
-        tab_name: Name shown on the asset-bar tab.
-    """
-    history_step = search.append_history_step(
-        search_keywords="",
-        search_results=shown,
-        search_results_orig={"results": [], "count": len(shown)},
-    )
-    history_step["tab_name"] = tab_name
-    search.update_tab_name(search.get_active_tab(), history_step)
-    _open_asset_bar()
-
-
-def _open_asset_bar() -> None:
+def _open_asset_bar(reset_scroll: bool = True) -> None:
     from .asset_bar import asset_bar_op
 
     ui_props = bpy.context.window_manager.blenderkitUI  # type: ignore[attr-defined]
@@ -294,7 +336,8 @@ def _open_asset_bar() -> None:
         bpy.ops.view3d.run_assetbar_fix_context(keep_running=True, do_search=False)  # type: ignore[attr-defined]
     for operator in asset_bar_op.live_asset_bar_operators():
         try:
-            operator.scroll_offset = 0
+            if reset_scroll:
+                operator.scroll_offset = 0
             operator.update_buttons()
         except ReferenceError:
             continue
@@ -606,6 +649,11 @@ def handle_request_task(task: client_tasks.Task) -> bool:
     if task.status == "error":
         bk_logger.warning("Collections request failed: %s", task.message)
         if action == "list":
+            history_step = search.get_history_step(listing.get("step_id", ""))
+            if history_step is not None and not listing.get("get_next"):
+                _fill_step(history_step, [], {"results": [], "count": 0})
+            elif history_step is not None:
+                history_step["is_searching"] = False
             listing.clear()
             reports.add_report(task.message, type="ERROR")
         elif action == "items":
@@ -633,11 +681,8 @@ def handle_request_task(task: client_tasks.Task) -> bool:
 
 
 # -----------------------------------------------------------------------------
-# Operators and menu
+# Operators and popup
 # -----------------------------------------------------------------------------
-
-# Tile the collection menu was opened for.
-menu_tile: dict = {}
 
 
 def collection_page_url(uuid: str) -> str:
@@ -645,15 +690,114 @@ def collection_page_url(uuid: str) -> str:
     return f"{global_vars.SERVER}/collections/{uuid}/"
 
 
-def show_menu(tile: dict) -> None:
-    """Open the context menu of a collection tile.
+def close_popup(context: bpy.types.Context) -> None:
+    """Close the collection popup a button of it was clicked in.
 
     Args:
-        tile: Collection tile that was right-clicked.
+        context: Context of the clicked button.
     """
-    menu_tile.clear()
-    menu_tile.update(tile)
-    bpy.ops.wm.call_menu(name=BLENDERKIT_MT_collection_menu.bl_idname)
+    # Same as ClosePopupButton: resetting the screen closes open popups.
+    if context.window is not None:
+        context.window.screen = context.window.screen
+
+
+def is_for_sale(tile: dict) -> bool:
+    """Return True for a paid collection the user does not own yet."""
+    label = price_label(tile)
+    return label is not None and label[0] != "\u2713"
+
+
+def draw_popup_properties(layout: bpy.types.UILayout, tile: dict) -> None:
+    """Draw the properties box of a collection in the asset popup card.
+
+    Args:
+        layout: Layout of the popup card's properties column.
+        tile: Collection tile.
+    """
+    box = layout.box()
+    box.scale_y = 0.6
+    box.label(text="Properties")
+    box.separator()
+    count = tile.get("itemCount", 0)
+    rows = [("Assets", str(count))]
+    if tile.get("ownerName"):
+        rows.append(("Curated by", tile["ownerName"]))
+    label = price_label(tile)
+    if label is not None:
+        rows.append(("Price", "Owned" if not is_for_sale(tile) else label[0].strip()))
+        rows.append(("Sold as", "One complete set"))
+    if tile.get("visibility"):
+        rows.append(("Visibility", str(tile["visibility"]).capitalize()))
+    for left, right in rows:
+        split = box.row().split(factor=0.35)
+        split.alignment = "RIGHT"
+        split.label(text=left)
+        split.label(text=right)
+
+
+def draw_popup_menu(layout: bpy.types.UILayout, tile: dict) -> None:
+    """Draw the actions of a collection in the asset popup card's menu column.
+
+    Args:
+        layout: Layout of the popup card's menu column.
+        tile: Collection tile.
+    """
+    uuid = tile["id"]
+    layout.operator_context = "EXEC_DEFAULT"
+    op = layout.operator(
+        BLENDERKIT_OT_open_collection.bl_idname,
+        text="Open in mini asset bar",
+        icon="SEQ_STRIP_DUPLICATE",
+    )
+    op.collection_id = uuid
+    op.mode = "MINI_BAR"
+    op = layout.operator(
+        BLENDERKIT_OT_open_collection.bl_idname,
+        text="Show as asset bar results",
+        icon="VIEWZOOM",
+    )
+    op.collection_id = uuid
+    op.mode = "SEARCH"
+    layout.operator(
+        "wm.url_open", text="View collection online", icon="URL"
+    ).url = collection_page_url(uuid)
+    if not tile.get("canEdit"):
+        op = layout.operator(
+            BLENDERKIT_OT_collection_bookmark.bl_idname,
+            text="Remove bookmark",
+            icon="BOOKMARKS",
+        )
+        op.collection_id = uuid
+        op.bookmarked = False
+
+
+def draw_popup_main_button(layout: bpy.types.UILayout, tile: dict) -> None:
+    """Draw the big button under the thumbnail of the asset popup card.
+
+    Opens the collection, or its website page to buy a paid one: collections
+    are sold on the website only.
+
+    Args:
+        layout: The large-button row under the thumbnail.
+        tile: Collection tile.
+    """
+    from .asset_bar import asset_bar_op
+
+    if is_for_sale(tile):
+        layout.operator(
+            "wm.url_open",
+            text=f"Buy on the website - {price_label(tile)[0].strip()}",
+            icon="URL",
+        ).url = collection_page_url(tile["id"])
+        return
+    layout.operator_context = "EXEC_DEFAULT"
+    op = layout.operator(
+        BLENDERKIT_OT_open_collection.bl_idname,
+        text="Open Collection",
+        icon="ASSET_MANAGER",
+    )
+    op.collection_id = tile["id"]
+    op.mode = asset_bar_op.collection_click_mode()
 
 
 class BLENDERKIT_OT_show_collections(bpy.types.Operator):
@@ -666,6 +810,7 @@ class BLENDERKIT_OT_show_collections(bpy.types.Operator):
     scope: bpy.props.EnumProperty(  # type: ignore[valid-type]
         name="Collections",
         items=(
+            ("all", "All", "All collections you can see"),
             ("bookmarked", "Bookmarked", "Collections you bookmarked on the website"),
             ("mine", "Mine", "Collections you created"),
         ),
@@ -696,6 +841,7 @@ class BLENDERKIT_OT_open_collection(bpy.types.Operator):
     def execute(self, context):
         from .asset_bar import asset_bar_op
 
+        close_popup(context)
         tile = tiles.get(self.collection_id)
         if tile is None:
             return {"CANCELLED"}
@@ -726,53 +872,15 @@ class BLENDERKIT_OT_collection_bookmark(bpy.types.Operator):
     def execute(self, context):
         if not self.collection_id:
             return {"CANCELLED"}
+        close_popup(context)
         set_bookmark(self.collection_id, self.bookmarked)
         return {"FINISHED"}
-
-
-class BLENDERKIT_MT_collection_menu(bpy.types.Menu):
-    bl_idname = "BLENDERKIT_MT_collection_menu"
-    bl_label = "Collection"
-
-    def draw(self, context):
-        layout = self.layout
-        uuid = menu_tile.get("id", "")
-        if not uuid:
-            return
-        layout.label(text=menu_tile.get("displayName", ""))
-        op = layout.operator(
-            BLENDERKIT_OT_open_collection.bl_idname,
-            text="Open in mini asset bar",
-            icon="SEQ_STRIP_DUPLICATE",
-        )
-        op.collection_id = uuid
-        op.mode = "MINI_BAR"
-        op = layout.operator(
-            BLENDERKIT_OT_open_collection.bl_idname,
-            text="Show as asset bar results",
-            icon="VIEWZOOM",
-        )
-        op.collection_id = uuid
-        op.mode = "SEARCH"
-        layout.separator()
-        layout.operator(
-            "wm.url_open", text="View collection online", icon="URL"
-        ).url = collection_page_url(uuid)
-        if not menu_tile.get("canEdit"):
-            op = layout.operator(
-                BLENDERKIT_OT_collection_bookmark.bl_idname,
-                text="Remove bookmark",
-                icon="BOOKMARKS",
-            )
-            op.collection_id = uuid
-            op.bookmarked = False
 
 
 classes = (
     BLENDERKIT_OT_show_collections,
     BLENDERKIT_OT_open_collection,
     BLENDERKIT_OT_collection_bookmark,
-    BLENDERKIT_MT_collection_menu,
 )
 
 

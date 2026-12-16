@@ -159,6 +159,7 @@ class MiniAssetBar:
         anchor=None,
         on_drag=None,
         x_bounds=None,
+        show_names=False,
     ):
         self.context = context
         self.assets = list(assets)
@@ -168,8 +169,11 @@ class MiniAssetBar:
         self.text_size = text_size
         self.corner_radius = corner_radius
         self.header_height = max(28, text_size + 16)
+        # Names instead of prices under the tiles, e.g. for the assets of a
+        # collection, which is sold as a whole.
+        self.show_names = show_names
         self.price_rows = 1
-        for asset in self.assets:
+        for asset in [] if show_names else self.assets:
             current, original, background = price_bubble_style(asset)
             if (
                 original
@@ -267,7 +271,20 @@ class MiniAssetBar:
         for widget in self.widgets:
             widget.init(self.context)
 
+    def name_widget(self, asset, x, y):
+        width = self.tile_size - 8
+        name = BL_UI_Label(x + width // 2, y, width, self.text_size + 2)
+        name.text_size = self.text_size
+        name.text = fit_label(
+            asset.get("displayName") or asset.get("name", ""), width, self.text_size
+        )
+        name.text_color = colors.TEXT_DIM
+        name._halign = "CENTER"
+        return name
+
     def price_widgets(self, asset, x, y):
+        if self.show_names:
+            return [self.name_widget(asset, x, y)]
         current, original, background = price_bubble_style(asset)
         width = self.tile_size - 8
         wrap = (

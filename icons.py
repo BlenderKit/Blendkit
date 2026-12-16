@@ -60,6 +60,7 @@ icons_read = {
     "logo_youtube.png": "logo_youtube",
     "asset_type_printable.png": "asset_type_printable",
     "asset_type_author.png": "asset_type_author",
+    "asset_type_collection.png": "asset_type_collection",
 }
 
 # fill the icon_collections["previews"] with icons of numbers for complexity rating
@@ -105,10 +106,29 @@ verification_icons = {
 icons_read.update(verification_icons)
 
 
+def icons_generation() -> int:
+    """Return how many times the icons were loaded in this Blender session.
+
+    Icon ids change whenever the icons are loaded again (e.g. when the add-on
+    is registered twice without being re-imported). Enum item caches holding
+    icon ids must include this in their cache key, or Blender draws the stale
+    ids as missing icons.
+
+    Returns:
+        A counter that grows on every ``register_icons``.
+    """
+    return _generation[0]
+
+
+_generation = [0]
+
+
 def register_icons():
     # Note that preview collections returned by bpy.utils.previews
     # are regular py objects - you can use them to store custom data.
     import bpy.utils.previews
+
+    _generation[0] += 1
 
     pcoll = bpy.utils.previews.new()
 

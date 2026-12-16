@@ -2302,6 +2302,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         version_warning_icon._is_grid_widget = True
         bookmark_button._is_grid_widget = True
         author_button._is_grid_widget = True
+        price_badge._is_grid_widget = True
         progress_bar._is_grid_widget = True
 
         return new_button
@@ -3499,10 +3500,10 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             progress = self.scroll_offset / float(self.wcount) + phase_slots
             track_length = bar_inner_height
         else:
-            # Horizontal: scrolling moves item-by-item.
+            # Horizontal: scrolling moves item-by-item, one slot per step.
             total_units = total
             visible_units = self.wcount
-            progress = self.scroll_offset + phase_slots * self.wcount
+            progress = self.scroll_offset + phase_slots
             track_length = bar_inner_width
 
         if total_units <= visible_units:
@@ -4482,6 +4483,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         on_context: Optional[Callable] = None,
         anchor: Optional[tuple] = None,
         on_drag: Optional[Callable] = None,
+        show_names: bool = False,
     ) -> None:
         """Open a mini asset bar overlay above the main asset bar.
 
@@ -4494,6 +4496,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 list starting over that tile instead of a grid at the cursor.
             on_drag: Optional callback called on press of a tile, before
                 release, to start dragging the asset; replaces on_select.
+            show_names: Show asset names under the tiles instead of prices.
         """
         self.close_mini_asset_bar()
         if not assets:
@@ -4519,6 +4522,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             anchor=anchor,
             on_drag=on_drag,
             x_bounds=self.mini_bar_x_bounds(context),
+            show_names=show_names,
         )
         # Reuse a dim that is still fading out so moving between parents
         # continues from its current darkness instead of flickering.
@@ -4610,7 +4614,10 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         return True
 
     def select_mini_variant(self, parent, asset_index, variant, show_details=False):
-        self.close_mini_asset_bar()
+        if show_details:
+            self.keep_mini_bar_behind_popup()
+        else:
+            self.close_mini_asset_bar()
         parent["selectedVariantId"] = variant["id"]
         ui_props = bpy.context.window_manager.blenderkitUI
         ui_props.active_index = asset_index
@@ -4731,8 +4738,34 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             assets,
             tile.get("displayName", ""),
             on_select=lambda asset_data: None,
+            on_context=self.show_collection_asset_details,
             on_drag=self.drag_collection_asset,
+            # The collection is sold as a whole, not per asset.
+            show_names=True,
         )
+
+    def show_collection_asset_details(self, asset_data: dict) -> None:
+        """Show the detail popup of an asset in a collection mini asset bar.
+
+        Args:
+            asset_data: The asset, remembered by ``search.remember_assets``.
+        """
+        self.keep_mini_bar_behind_popup()
+        bpy.ops.wm.blenderkit_asset_popup(
+            "INVOKE_DEFAULT", asset_base_id=asset_data["assetBaseId"]
+        )
+
+    def keep_mini_bar_behind_popup(self) -> None:
+        """Keep the mini asset bar open under a popup opened from it.
+
+        The popup closes once the cursor leaves it, usually outside the mini
+        bar; the bar then stays open until the cursor gets back in, or the
+        user clicks elsewhere.
+        """
+        mini = getattr(self, "mini_asset_bar", None)
+        if mini is not None:
+            mini.entered = False
+        self.hide_tooltip()
 
     def drag_collection_asset(self, asset_data: dict) -> None:
         """Start dragging an asset from a collection mini asset bar.
@@ -4795,9 +4828,10 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         corner.set_location(asset_button.x, asset_button.y)
         corner.x_screen, corner.y_screen = asset_button.x_screen, asset_button.y_screen
         corner.set_mouse_down(self.open_collection_from_badge)
-        corner.tooltip_text = f"{count} asset{'s' if count != 1 else ''}"
-        corner.set_mouse_enter(self.show_badge_tooltip)
-        corner.set_mouse_exit(self.hide_badge_tooltip)
+        # No tooltip: the corner shows the asset count itself.
+        corner.tooltip_text = ""
+        corner.set_mouse_enter(None)
+        corner.set_mouse_exit(None)
 
         price = asset_collections.price_label(asset_data)
         pill = asset_button.price_badge
@@ -5173,9 +5207,6 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 if sr[search_index].get("placeholder"):
                     return
                 if sr[search_index].get("assetType") == "author":
-                    return
-                if asset_collections.is_collection(sr[search_index]):
-                    asset_collections.show_menu(sr[search_index])
                     return
                 self.active_index = search_index
                 ui_props = bpy.context.window_manager.blenderkitUI

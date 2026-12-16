@@ -14,7 +14,7 @@ from ..asset_bar.mini_asset_bar import (
 
 class TestMiniPriceBubbles(unittest.TestCase):
     def test_discount_bubble_uses_strikethrough_and_wraps_without_smaller_text(self):
-        owner = SimpleNamespace(tile_size=180, text_size=24)
+        owner = SimpleNamespace(tile_size=180, text_size=24, show_names=False)
         asset = {"isForSale": True, "userPrice": "34.85", "basePrice": "41.00"}
         with (
             patch(

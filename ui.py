@@ -103,7 +103,9 @@ def get_large_thumbnail_path(asset_data) -> str:
     # Use the asset's own type, not the currently active UI asset type: these can
     # differ (e.g. the rating nudge popup rates an asset outside the current search).
     asset_type = asset_data.get("assetType") or ui_props.asset_type
-    directory = paths.get_temp_dir(f"{asset_type.lower()}_search")
+    directory = asset_data.get("thumbnail_dir") or paths.get_temp_dir(
+        f"{asset_type.lower()}_search"
+    )
     if not directory:
         return ""
     return os.path.join(directory, thumbnail)

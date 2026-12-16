@@ -332,6 +332,8 @@ def asset_type_callback(self, context):
         self.down_up,
         getattr(prefs, "experimental_features", False),
         getattr(prefs, "author_tab", False),
+        # Icon ids change when the icons are loaded again.
+        icons.icons_generation(),
     )
     if key == _asset_type_enum_cache_key and _asset_type_enum_items:
         return _asset_type_enum_items
@@ -352,6 +354,13 @@ def asset_type_callback(self, context):
                 "Find 3D printable models",
                 pcoll["asset_type_printable"].icon_id,
                 6,
+            ),
+            (
+                "COLLECTION",
+                "Collections",
+                "Find asset collections",
+                pcoll["asset_type_collection"].icon_id,
+                9,
             ),
         ]
 
@@ -1379,6 +1388,23 @@ class BlenderKitAddonSearchProps(PropertyGroup, BlenderKitCommonSearchProps):
 
 class BlenderKitAuthorSearchProps(PropertyGroup, BlenderKitCommonSearchProps):
     pass
+
+
+class BlenderKitCollectionSearchProps(PropertyGroup, BlenderKitCommonSearchProps):
+    collection_scope: EnumProperty(  # type: ignore[valid-type]
+        name="Collections",
+        items=(
+            ("ALL", "All", "All collections you can see"),
+            ("MINE", "Mine", "Collections you created"),
+            ("BOOKMARKED", "Bookmarked", "Collections you bookmarked on the website"),
+        ),
+        default="ALL",
+        update=lambda self, context: (
+            search.search_update(self, context)
+            if context.window_manager.blenderkitUI.asset_type == "COLLECTION"
+            else None
+        ),
+    )
 
 
 class BlenderKitHDRUploadProps(PropertyGroup, BlenderKitCommonUploadProps):
@@ -3021,6 +3047,7 @@ classes = (
     BlenderKitNodeGroupUploadProps,
     BlenderKitAddonSearchProps,
     BlenderKitAuthorSearchProps,
+    BlenderKitCollectionSearchProps,
 )
 
 
@@ -3106,6 +3133,9 @@ def register():
     )
     bpy.types.WindowManager.blenderkit_author = PointerProperty(
         type=BlenderKitAuthorSearchProps
+    )
+    bpy.types.WindowManager.blenderkit_collection = PointerProperty(
+        type=BlenderKitCollectionSearchProps
     )
     if bpy.app.factory_startup is False:
         user_preferences = bpy.context.preferences.addons[__package__].preferences
@@ -3205,6 +3235,7 @@ def unregister():
     del bpy.types.WindowManager.blenderkit_nodegroup
     del bpy.types.WindowManager.blenderkit_addon
     del bpy.types.WindowManager.blenderkit_author
+    del bpy.types.WindowManager.blenderkit_collection
 
     del bpy.types.Scene.blenderkit
     del bpy.types.Object.blenderkit

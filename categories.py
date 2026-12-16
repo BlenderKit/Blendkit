@@ -128,6 +128,7 @@ def handle_categories_task(task: client_tasks.Task):
         "PRINTABLE": ["printable"],
         "ADDON": ["addon"],
         "AUTHOR": ["author"],
+        "COLLECTION": ["collection"],
     }
 
     if task.status == "finished":

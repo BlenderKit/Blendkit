@@ -2034,6 +2034,26 @@ def search(get_next=False, query=None, author_id=""):
         # search already running, skipping
         return
 
+    if ui_props.asset_type == "COLLECTION" and not query:
+        # The Collections tab lists collections, not assets. A collection
+        # opened as results is left behind by a new collection search.
+        from . import asset_collections
+
+        if not get_next:
+            filters = [
+                f
+                for f in get_active_filters()
+                if f.get("term") != asset_collections.ASSET_TYPE
+            ]
+            set_active_filters_for_tab(get_active_tab(), filters)
+            ui_state = active_history_step.get("ui_state")
+            if ui_state is not None:
+                ui_state["active_filters"] = copy.deepcopy(filters)
+            active_history_step.pop("tab_name", None)
+            update_tab_name(get_active_tab(), active_history_step)
+        asset_collections.search_collections(active_history_step, get_next=get_next)
+        return
+
     if not query:
         if ui_props.asset_type == "MODEL":
             if not hasattr(wm, "blenderkit_models"):
@@ -2259,6 +2279,9 @@ def update_filters():
         sprops.use_filters = fcommon
     elif ui_props.asset_type == "AUTHOR":
         sprops.use_filters = fcommon
+    elif ui_props.asset_type == "COLLECTION":
+        # Asset filters do not apply to collections.
+        sprops.use_filters = sprops.collection_scope != "ALL"
     return True
 
 
@@ -2842,6 +2865,8 @@ def get_ui_state():
         store_props = []  # Addons don't need to store specific props
     elif asset_type == "AUTHOR":
         store_props = []  # Authors don't need to store specific props
+    elif asset_type == "COLLECTION":
+        store_props = ["collection_scope"]
 
     search_props = utils.get_search_props()
 

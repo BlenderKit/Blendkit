@@ -614,6 +614,11 @@ def get_search_props():
         if not hasattr(wm, "blenderkit_author"):
             return
         props = wm.blenderkit_author
+
+    if uiprops.asset_type == "COLLECTION":
+        if not hasattr(wm, "blenderkit_collection"):
+            return
+        props = wm.blenderkit_collection
     return props
 
 
