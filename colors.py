@@ -41,9 +41,6 @@ BLUE = (0.8, 0.8, 1, 0.8)
 """BLUE Color for validator reports."""
 
 ACTIVE_BLUE = (0.7, 0.8, 1.0, 1.0)
-
-# border of collection tiles in the asset bar
-COLLECTION_ORANGE = (1.0, 0.72, 0.3, 1.0)
 """ACTIVE_BLUE Color for active elements in the UI, mainly filters."""
 
 GREEN_PRICE = (0.42, 0.49, 0.19, 1.0)

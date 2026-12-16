@@ -310,5 +310,69 @@ class TestMiniBarDrag(unittest.TestCase):
         )
 
 
+class TestCollectionPrice(unittest.TestCase):
+    def label(self, **collection):
+        tile = asset_collections.make_tile(dict({"uuid": "p1"}, **collection))
+        result = asset_collections.price_label(tile)
+        return result[0].strip() if result else None
+
+    def test_free_collections_show_no_price(self):
+        self.assertIsNone(self.label())
+        self.assertIsNone(self.label(price=None))
+        self.assertIsNone(self.label(price="0.00"))
+        self.assertIsNone(self.label(price="not a price"))
+
+    def test_price_is_shown_until_owned(self):
+        self.assertEqual(self.label(price="12.00"), "$12")
+        self.assertEqual(self.label(price="4.99"), "$4.99")
+        self.assertEqual(self.label(price="12.00", owned=True), "\u2713")
+        self.assertEqual(self.label(price="12.00", canEdit=True), "\u2713")
+
+
+class TestCollectionMiniBarOpening(unittest.TestCase):
+    def setUp(self):
+        self.tile = asset_collections.make_tile({"uuid": "c1", "title": "Chairs"})
+        self.owner = SimpleNamespace(
+            _finished=False,
+            _pending_collection_mini_bar=None,
+            open_mini_asset_bar=Mock(),
+            drag_collection_asset=Mock(),
+        )
+        op = asset_bar_op.BlenderKitAssetBarOperator
+        self.owner.open_pending = lambda: op.open_pending_collection_mini_bar(
+            self.owner
+        )
+        self.show = lambda index, assets: op.show_collection_mini_bar(
+            self.owner, index, self.tile, assets
+        )
+
+    def test_opens_on_next_modal_event(self):
+        assets = [{"assetBaseId": "a"}]
+        with (
+            patch.object(asset_bar_op, "region_redraw"),
+            patch.object(search, "get_search_results", return_value=[self.tile]),
+        ):
+            self.show(0, assets)
+            # Loaded in a timer: no area yet, so nothing is drawn there.
+            self.owner.open_mini_asset_bar.assert_not_called()
+            self.owner.open_pending()
+            self.owner.open_pending()
+        self.owner.open_mini_asset_bar.assert_called_once()
+        self.assertEqual(
+            self.owner.open_mini_asset_bar.call_args[0][:2], (assets, "Chairs")
+        )
+
+    def test_skipped_when_results_changed(self):
+        with (
+            patch.object(asset_bar_op, "region_redraw"),
+            patch.object(
+                search, "get_search_results", return_value=[{"assetType": "model"}]
+            ),
+        ):
+            self.show(0, [{"assetBaseId": "a"}])
+            self.owner.open_pending()
+        self.owner.open_mini_asset_bar.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

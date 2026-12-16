@@ -17,6 +17,7 @@
 # ##### END GPL LICENSE BLOCK #####
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -371,12 +372,13 @@ class TestAssetBarVersionBadge(unittest.TestCase):
             version_warning_icon=Mock(visible=True),
             bookmark_button=Mock(visible=True),
             author_button=Mock(visible=True),
+            price_badge=Mock(visible=True, height=10, width=20),
             progress_bar=Mock(visible=True),
             red_alert=Mock(visible=True),
         )
 
     def create_operator(self, button):
-        return SimpleNamespace(
+        operator = SimpleNamespace(
             asset_buttons=[button],
             scroll_offset=0,
             button_size=100,
@@ -391,6 +393,13 @@ class TestAssetBarVersionBadge(unittest.TestCase):
             hide_badge_tooltip=Mock(),
             badge_tooltip=Mock(),
         )
+        operator.style_count_badge = partial(
+            asset_bar_op.BlenderKitAssetBarOperator.style_count_badge, operator
+        )
+        operator.reset_collection_corner = partial(
+            asset_bar_op.BlenderKitAssetBarOperator.reset_collection_corner, operator
+        )
+        return operator
 
     def test_badge_initialized_with_image_size_and_grid_clipping(self):
         operator = self.create_operator(None)
@@ -398,6 +407,7 @@ class TestAssetBarVersionBadge(unittest.TestCase):
         operator.version_warning_icons = []
         operator.bookmark_buttons = []
         operator.author_buttons = []
+        operator.price_badges = []
         operator.progress_bars = []
         operator.red_alerts = []
         operator.thumb_size = 92

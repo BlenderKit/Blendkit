@@ -1,4 +1,5 @@
 import math
+from typing import Optional
 
 from .. import colors, ui_bgl
 from ..bl_ui_widgets.bl_ui_button import BL_UI_Button
@@ -12,12 +13,22 @@ def price_area_height(text_size, price_rows=1):
 
 
 def mini_bar_layout(
-    count, tile_size, width, height, mouse_x, mouse_y, text_size=12, price_rows=1
+    count,
+    tile_size,
+    width,
+    height,
+    mouse_x,
+    mouse_y,
+    text_size=12,
+    price_rows=1,
+    x_bounds=None,
 ):
     margin = 8
     header = max(28, text_size + 16)
     row_height = tile_size + price_area_height(text_size, price_rows)
-    columns = max(1, min(count, int((width - margin * 4) // tile_size)))
+    # Keep clear of side panels (toolbar, sidebar) the way the main bar does.
+    min_x, max_x = x_bounds if x_bounds is not None else (0, width)
+    columns = max(1, min(count, int((max_x - min_x - margin * 4) // tile_size)))
     rows = max(
         1,
         min(
@@ -27,7 +38,9 @@ def mini_bar_layout(
     )
     panel_width = columns * tile_size + margin * 2
     panel_height = rows * row_height + header + margin * 2
-    left = max(margin, min(mouse_x - tile_size / 2, width - panel_width - margin))
+    left = max(
+        min_x + margin, min(mouse_x - tile_size / 2, max_x - panel_width - margin)
+    )
     top = max(
         margin, min(mouse_y - header - tile_size / 2, height - panel_height - margin)
     )
@@ -43,6 +56,7 @@ def mini_bar_vertical_layout(
     anchor_y: float,
     text_size: int = 12,
     price_rows: int = 1,
+    x_bounds: Optional[tuple] = None,
 ) -> tuple:
     """Lay out a single-column mini bar whose first tile covers the anchor tile.
 
@@ -58,6 +72,7 @@ def mini_bar_vertical_layout(
         anchor_y: Top edge of the parent tile (top-down).
         text_size: Text size used for the header and prices.
         price_rows: Number of price rows under each tile.
+        x_bounds: Optional ``(min_x, max_x)`` free of side panels.
 
     Returns:
         Tuple ``(left, top, width, height, columns, rows)``.
@@ -68,7 +83,8 @@ def mini_bar_vertical_layout(
     rows = max(1, min(count, int((height - header - margin * 4) // row_height)))
     panel_width = tile_size + margin * 2
     panel_height = rows * row_height + header + margin * 2
-    left = max(margin, min(anchor_x - margin, width - panel_width - margin))
+    min_x, max_x = x_bounds if x_bounds is not None else (0, width)
+    left = max(min_x + margin, min(anchor_x - margin, max_x - panel_width - margin))
     top = max(margin, min(anchor_y - header, height - panel_height - margin))
     return left, top, panel_width, panel_height, 1, rows
 
@@ -142,6 +158,7 @@ class MiniAssetBar:
         corner_radius=20,
         anchor=None,
         on_drag=None,
+        x_bounds=None,
     ):
         self.context = context
         self.assets = list(assets)
@@ -169,6 +186,8 @@ class MiniAssetBar:
         # Called on press, so a tile can be dragged out of the bar.
         self.on_drag = on_drag
         self.pressed_button = None
+        # Leaving the bar closes it only once the cursor has been inside.
+        self.entered = False
         self.on_context = on_context
         self.offset = 0
         # With an anchor (the hovered parent tile) the bar opens as a vertical
@@ -185,6 +204,7 @@ class MiniAssetBar:
             y,
             text_size,
             self.price_rows,
+            x_bounds,
         )
         self.widgets = []
         self.buttons = []

@@ -27,6 +27,7 @@ import bpy
 from . import (
     client_lib,
     client_tasks,
+    colors,
     datas,
     global_vars,
     paths,
@@ -168,6 +169,9 @@ def make_tile(collection: dict) -> dict:
         "itemCount": collection.get("itemCount", 0),
         "visibility": collection.get("visibility", ""),
         "canEdit": collection.get("canEdit", False),
+        # Paid collections: USD price, empty when free; "owned" once bought.
+        "price": collection.get("price"),
+        "owned": bool(collection.get("owned", False)),
     }
     tiles[uuid] = tile
     return tile
@@ -176,6 +180,27 @@ def make_tile(collection: dict) -> dict:
 def is_collection(asset_data: Optional[dict]) -> bool:
     """Return True for asset-bar data of a collection tile."""
     return bool(asset_data) and asset_data.get("assetType") == ASSET_TYPE
+
+
+def price_label(tile: dict) -> Optional[tuple]:
+    """Return the price badge of a paid collection tile.
+
+    Args:
+        tile: Collection tile from ``make_tile``.
+
+    Returns:
+        ``(text, color)``: a check mark once owned, else the price; None if free.
+    """
+    try:
+        price = float(tile.get("price") or 0)
+    except (TypeError, ValueError):
+        return None
+    if price <= 0:
+        return None
+    if tile.get("owned") or tile.get("canEdit"):
+        return "\u2713", colors.GREEN_PRICE
+    text = f"{price:.0f}" if price.is_integer() else f"{price:.2f}"
+    return f" ${text} ", colors.PURPLE_PRICE
 
 
 def tile_tooltip(tile: dict) -> str:
