@@ -8,7 +8,11 @@ be dragged into the scene, or as results in the asset bar
 
 Server API (``/api/v1/collections/``):
 
-- ``?scope=bookmarked|mine`` lists collections.
+- ``?scope=all|mine|bookmarked&search=`` lists collections. There is no
+  "others" scope, and "bookmarked" cannot be combined with an owner: the
+  user's own collections are kept or dropped here.
+- ``&ordering=`` asks for an order (``ORDERS``); servers without it list
+  recently modified first, so loaded results are also sorted here.
 - ``<uuid>/preview/`` returns the first assets, used for the tile cover.
 - ``<uuid>/items/`` returns the assets in the owner's order.
 - ``<uuid>/bookmark/`` adds (PUT) or removes (DELETE) a bookmark.
@@ -16,7 +20,9 @@ Server API (``/api/v1/collections/``):
   asset data, which drag and drop and download need.
 """
 
+import datetime
 import logging
+import math
 import os
 import threading
 import urllib.parse
@@ -44,9 +50,14 @@ bk_logger = logging.getLogger(__name__)
 ASSET_TYPE = "collection"
 # ``ui_props.asset_type`` of the Collections tab of the asset bar.
 UI_ASSET_TYPE = "COLLECTION"
-# Scopes of the collection listing; "all" is every collection the user can see.
-SCOPES = ("all", "mine", "bookmarked")
+# Owner scopes of the collection listing (``collection_scope``): "all" is every
+# collection the user can see, "others" is "all" without the user's own.
+# The asset bar's bookmark toggle limits any of them to bookmarked collections.
+SCOPES = ("all", "mine", "others")
 LIST_PAGE_SIZE = 50
+# Orders of the collection listing (``collection_order``): the date field,
+# "-" for descending. "-modified" is the server's default.
+ORDERS = ("-modified", "modified", "-created", "created")
 ITEMS_PAGE_SIZE = 100
 # The server keeps at most this many assets in a collection.
 MAX_ITEMS = 500
@@ -169,6 +180,8 @@ def make_tile(collection: dict) -> dict:
         },
         "ownerName": collection.get("ownerName", ""),
         "itemCount": collection.get("itemCount", 0),
+        "created": collection.get("created", ""),
+        "modified": collection.get("modified", ""),
         "visibility": collection.get("visibility", ""),
         "isPrivate": collection.get("visibility") == "private",
         "canEdit": collection.get("canEdit", False),
@@ -231,12 +244,16 @@ def show_collections(scope: str = "bookmarked") -> None:
     """Switch the asset bar to the Collections tab with the given scope.
 
     Args:
-        scope: "all", "mine" for the user's own collections, or "bookmarked"
-            for collections bookmarked on the website.
+        scope: "all", "mine" for the user's own collections, "others" for
+            collections of other people, or "bookmarked" for all collections
+            bookmarked on the website.
 
     Raises:
         ValueError: For an unknown scope.
     """
+    bookmarked = scope == "bookmarked"
+    if bookmarked:
+        scope = "all"
     if scope not in SCOPES:
         raise ValueError(f"Unknown collections scope: {scope}")
     wm = bpy.context.window_manager
@@ -244,6 +261,7 @@ def show_collections(scope: str = "bookmarked") -> None:
     ui_props.search_lock = True
     try:
         wm.blenderkit_collection.collection_scope = scope.upper()  # type: ignore[attr-defined]
+        ui_props.search_bookmarks = bookmarked
         ui_props.asset_type = UI_ASSET_TYPE
         ui_props.search_keywords = ""
     finally:
@@ -264,25 +282,108 @@ def search_collections(history_step: dict, get_next: bool = False) -> None:
     wm = bpy.context.window_manager
     ui_props = wm.blenderkitUI  # type: ignore[attr-defined]
     scope = wm.blenderkit_collection.collection_scope.lower()  # type: ignore[attr-defined]
+    bookmarked = ui_props.search_bookmarks
     if get_next:
         next_url = (history_step.get("search_results_orig") or {}).get("next")
         if not next_url:
             return
         url = _same_server_url(next_url, "")
     else:
-        if scope != "all" and not utils.user_logged_in():
+        if (scope == "mine" or bookmarked) and not utils.user_logged_in():
             _fill_step(history_step, [], {"results": [], "count": 0})
             reports.add_report("Log in to see your collections.", type="ERROR")
             return
-        params = {"scope": scope, "page_size": LIST_PAGE_SIZE}
+        if bookmarked:
+            server_scope = "bookmarked"
+        else:
+            server_scope = "all" if scope == "others" else scope
+        params = {
+            "scope": server_scope,
+            "page_size": LIST_PAGE_SIZE,
+            "ordering": _order(),
+        }
         keywords = ui_props.search_keywords.strip()
         if keywords:
             params["search"] = keywords
         url = collections_url("?" + urllib.parse.urlencode(params))
     listing.clear()
-    listing.update({"step_id": history_step["id"], "get_next": get_next})
+    listing.update(
+        {
+            "step_id": history_step["id"],
+            "get_next": get_next,
+            "owner_filter": _owner_filter(scope, bookmarked),
+            "order": _order(),
+        }
+    )
     history_step["is_searching"] = True
     _request(url, error="Could not load collections")
+
+
+def _order() -> str:
+    """Return the order of the collection listing chosen by the user.
+
+    Returns:
+        One of ``ORDERS``.
+    """
+    sprops = bpy.context.window_manager.blenderkit_collection  # type: ignore[attr-defined]
+    order = getattr(sprops, "collection_order", ORDERS[0])
+    return order if order in ORDERS else ORDERS[0]
+
+
+def sort_tiles(tile_list: list[dict], order: str) -> list[dict]:
+    """Sort collection tiles by a date field.
+
+    Args:
+        tile_list: Collection tiles.
+        order: One of ``ORDERS``.
+
+    Returns:
+        The tiles in the order; tiles without the date come last.
+    """
+    field = order.lstrip("-")
+    descending = order.startswith("-")
+
+    def key(tile: dict) -> float:
+        try:
+            stamp = datetime.datetime.fromisoformat(tile.get(field) or "").timestamp()
+        except ValueError:
+            return math.inf  # unknown dates last, in both directions
+        return -stamp if descending else stamp
+
+    return sorted(tile_list, key=key)
+
+
+def _owner_filter(scope: str, bookmarked: bool) -> Optional[tuple[bool, str]]:
+    """Return how to filter listed collections by owner, if the server cannot.
+
+    Args:
+        scope: The owner scope, see ``SCOPES``.
+        bookmarked: Whether the server lists bookmarked collections.
+
+    Returns:
+        (keep, user id): keep only the user's own collections, or drop them;
+        None to keep the listing as it is.
+    """
+    user_id = my_user_id()
+    if user_id is None:
+        return None
+    if scope == "others":
+        return (False, user_id)
+    if scope == "mine" and bookmarked:
+        return (True, user_id)
+    return None
+
+
+def my_user_id() -> Optional[str]:
+    """Return the id of the logged in user, as collection tiles store it.
+
+    Returns:
+        The user id, or None when nobody is logged in.
+    """
+    profile = global_vars.BKIT_PROFILE
+    if profile is None or not utils.user_logged_in():
+        return None
+    return str(profile.id)
 
 
 def _fill_step(history_step: dict, shown: list[dict], orig: dict) -> None:
@@ -297,23 +398,32 @@ def _handle_list(task: client_tasks.Task) -> None:
         return
     history_step = search.get_history_step(listing["step_id"])
     get_next = listing["get_next"]
+    owner_filter = listing.get("owner_filter")
+    order = listing.get("order", ORDERS[0])
     listing.clear()
     if history_step is None:
         return  # the user moved on to another search
     result = task.result if isinstance(task.result, dict) else {}
     tiles_found = [make_tile(c) for c in result.get("results") or []]
+    count = result.get("count", len(tiles_found))
+    if owner_filter is not None:
+        keep, user_id = owner_filter
+        kept = [t for t in tiles_found if (t["author"]["id"] == user_id) == keep]
+        count = max(0, count - (len(tiles_found) - len(kept)))
+        tiles_found = kept
     shown = []
     if get_next:
         # Drop the placeholders the asset bar added while the page loaded.
         previous = history_step.get("search_results") or []
         shown = [tile for tile in previous if not tile.get("placeholder")]
     shown.extend(tiles_found)
+    shown = sort_tiles(shown, order)
     _fill_step(
         history_step,
         shown,
         {
             "results": [],
-            "count": result.get("count", len(shown)),
+            "count": count,
             "next": result.get("next"),
         },
     )
@@ -813,6 +923,7 @@ class BLENDERKIT_OT_show_collections(bpy.types.Operator):
             ("all", "All", "All collections you can see"),
             ("bookmarked", "Bookmarked", "Collections you bookmarked on the website"),
             ("mine", "Mine", "Collections you created"),
+            ("others", "Others", "Collections created by other people"),
         ),
         default="bookmarked",
     )

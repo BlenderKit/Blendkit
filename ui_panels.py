@@ -2360,6 +2360,34 @@ class VIEW3D_PT_blenderkit_advanced_author_search(Panel):
         draw_common_filters(self.layout, ui_props)
 
 
+class VIEW3D_PT_blenderkit_advanced_collection_search(Panel):
+    bl_category = "Blendkit"
+    bl_idname = "VIEW3D_PT_blenderkit_advanced_collection_search"
+    bl_parent_id = "VIEW3D_PT_blenderkit_unified"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_label = "Search filters"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        ui_props = bpy.context.window_manager.blenderkitUI
+        if not global_vars.CLIENT_RUNNING:
+            return False
+        return ui_props.down_up == "SEARCH" and ui_props.asset_type == "COLLECTION"
+
+    def draw(self, context):
+        set_overlay_panel_active()
+        wm = bpy.context.window_manager
+        col = self.layout.column(align=True)
+        col.label(text="Show")
+        col.prop(wm.blenderkit_collection, "collection_scope", expand=True)
+        self.layout.prop(wm.blenderkit_collection, "collection_order")
+        self.layout.prop(
+            wm.blenderkitUI, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS"
+        )
+
+
 class VIEW3D_PT_blenderkit_advanced_printable_search(Panel):
     bl_category = "Blendkit"
     bl_idname = "VIEW3D_PT_blenderkit_advanced_printable_search"
@@ -5153,9 +5181,9 @@ def header_search_draw(self, context):
         layout, ui_props, context
     )  # Ensure search field is drawn in HDR search panel
 
-    # Collections have no categories, and asset bookmarks do not apply.
+    layout.prop(ui_props, "search_bookmarks", text="", icon="BOOKMARKS")
+    # Collections have no categories.
     if ui_props.asset_type != "COLLECTION":
-        layout.prop(ui_props, "search_bookmarks", text="", icon="BOOKMARKS")
         if (
             props.search_category == ui_props.asset_type.lower()
             or props.search_category == ""
@@ -5235,6 +5263,12 @@ def header_search_draw(self, context):
             text="",
             icon_value=icon_id,
         )
+    elif ui_props.asset_type == "COLLECTION":
+        layout.popover(
+            panel="VIEW3D_PT_blenderkit_advanced_collection_search",
+            text="",
+            icon_value=icon_id,
+        )
 
     # NSFW filter shield badge - only for models right now
     if preferences.nsfw_filter and ui_props.asset_type == "MODEL":
@@ -5252,7 +5286,8 @@ def header_search_draw(self, context):
             "wm.show_notifications", text="", icon_value=pcoll["bell"].icon_id
         )
 
-    if utils.profile_is_validator():
+    # Collections have no verification status.
+    if utils.profile_is_validator() and ui_props.asset_type != "COLLECTION":
         search_props = utils.get_search_props()
         layout.prop(search_props, "search_verification_status", text="")
 
@@ -5468,6 +5503,7 @@ classes = (
     VIEW3D_PT_blenderkit_advanced_nodegroup_search,
     VIEW3D_PT_blenderkit_advanced_addon_search,
     VIEW3D_PT_blenderkit_advanced_author_search,
+    VIEW3D_PT_blenderkit_advanced_collection_search,
     VIEW3D_PT_blenderkit_advanced_printable_search,
     VIEW3D_PT_blenderkit_categories,
     VIEW3D_PT_blenderkit_import_settings,

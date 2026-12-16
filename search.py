@@ -2281,7 +2281,11 @@ def update_filters():
         sprops.use_filters = fcommon
     elif ui_props.asset_type == "COLLECTION":
         # Asset filters do not apply to collections.
-        sprops.use_filters = sprops.collection_scope != "ALL"
+        sprops.use_filters = (
+            sprops.collection_scope != "ALL"
+            or ui_props.search_bookmarks
+            or sprops.collection_order != "-modified"
+        )
     return True
 
 
@@ -2866,7 +2870,7 @@ def get_ui_state():
     elif asset_type == "AUTHOR":
         store_props = []  # Authors don't need to store specific props
     elif asset_type == "COLLECTION":
-        store_props = ["collection_scope"]
+        store_props = ["collection_scope", "collection_order"]
 
     search_props = utils.get_search_props()
 

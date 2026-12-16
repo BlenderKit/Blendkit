@@ -128,9 +128,13 @@ class TestListing(CollectionStateTest):
         self.addCleanup(patcher.stop)
         self.base = asset_collections.collections_url()
 
-    def search(self, scope="ALL", keywords="", get_next=False, logged_in=True):
+    def search(
+        self, scope="ALL", keywords="", get_next=False, logged_in=True, bookmarks=False
+    ):
         wm = SimpleNamespace(
-            blenderkitUI=SimpleNamespace(search_keywords=keywords),
+            blenderkitUI=SimpleNamespace(
+                search_keywords=keywords, search_bookmarks=bookmarks
+            ),
             blenderkit_collection=SimpleNamespace(collection_scope=scope),
         )
         with (
@@ -150,12 +154,89 @@ class TestListing(CollectionStateTest):
         request = self.search(scope="MINE", keywords="red chairs")
         self.assertEqual(
             request.call_args.args[0],
-            f"{self.base}?scope=mine&page_size=50&search=red+chairs",
+            f"{self.base}?scope=mine&page_size=50&ordering=-modified&search=red+chairs",
         )
         self.assertTrue(self.step["is_searching"])
 
+    def test_others_hides_own_collections(self):
+        with patch.object(asset_collections, "my_user_id", return_value="7"):
+            request = self.search(scope="OTHERS")
+        self.assertEqual(
+            request.call_args.args[0],
+            f"{self.base}?scope=all&page_size=50&ordering=-modified",
+        )
+        theirs = collection(uuid="11111111-2222-4333-8444-555555555555", ownerId=8)
+        with patch.object(asset_collections, "_request"):
+            asset_collections.handle_request_task(
+                request_task(
+                    f"{self.base}?scope=all",
+                    {"results": [collection(), theirs], "count": 5},
+                )
+            )
+        self.assertEqual(
+            [tile["author"]["id"] for tile in self.step["search_results"]], ["8"]
+        )
+        self.assertEqual(self.step["search_results_orig"]["count"], 4)
+
+    def test_results_are_sorted_by_the_chosen_date(self):
+        old = collection(created="2026-01-01T10:00:00+01:00", title="Old")
+        new = collection(
+            uuid="11111111-2222-4333-8444-555555555555",
+            created="2026-12-01T10:00:00+01:00",
+            title="New",
+        )
+        asset_collections.listing.update(
+            {"step_id": "step-1", "get_next": False, "order": "-created"}
+        )
+        with patch.object(asset_collections, "_request"):
+            asset_collections.handle_request_task(
+                request_task(f"{self.base}?scope=all", {"results": [old, new]})
+            )
+        names = [tile["displayName"] for tile in self.step["search_results"]]
+        self.assertEqual(names, ["New", "Old"])
+
+    def test_tiles_without_dates_sort_last(self):
+        dated = {"modified": "2026-01-01T10:00:00+00:00", "name": "dated"}
+        undated = {"modified": "", "name": "undated"}
+        for order in asset_collections.ORDERS:
+            if order.endswith("modified"):
+                result = asset_collections.sort_tiles([undated, dated], order)
+                self.assertEqual(result[-1]["name"], "undated", order)
+
+    def test_others_works_without_login(self):
+        request = self.search(scope="OTHERS", logged_in=False)
+        request.assert_called_once()
+
+    def test_bookmarks_toggle_lists_bookmarked_collections(self):
+        request = self.search(bookmarks=True)
+        self.assertEqual(
+            request.call_args.args[0],
+            f"{self.base}?scope=bookmarked&page_size=50&ordering=-modified",
+        )
+
+    def test_my_bookmarked_collections(self):
+        with patch.object(asset_collections, "my_user_id", return_value="7"):
+            self.search(scope="MINE", bookmarks=True)
+        theirs = collection(uuid="11111111-2222-4333-8444-555555555555", ownerId=8)
+        with patch.object(asset_collections, "_request"):
+            asset_collections.handle_request_task(
+                request_task(
+                    f"{self.base}?scope=bookmarked",
+                    {"results": [collection(), theirs], "count": 2},
+                )
+            )
+        self.assertEqual(
+            [tile["author"]["id"] for tile in self.step["search_results"]], ["7"]
+        )
+        self.assertEqual(self.step["search_results_orig"]["count"], 1)
+
+    def test_bookmarks_need_login(self):
+        request = self.search(bookmarks=True, logged_in=False)
+        request.assert_not_called()
+        self.assertEqual(self.step["search_results"], [])
+
     def test_own_scopes_need_login(self):
-        request = self.search(scope="BOOKMARKED", logged_in=False)
+        request = self.search(scope="MINE", logged_in=False)
         request.assert_not_called()
         self.assertEqual(self.step["search_results"], [])
         self.assertFalse(self.step["is_searching"])

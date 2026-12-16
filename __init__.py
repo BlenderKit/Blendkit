@@ -1396,9 +1396,33 @@ class BlenderKitCollectionSearchProps(PropertyGroup, BlenderKitCommonSearchProps
         items=(
             ("ALL", "All", "All collections you can see"),
             ("MINE", "Mine", "Collections you created"),
-            ("BOOKMARKED", "Bookmarked", "Collections you bookmarked on the website"),
+            ("OTHERS", "Others", "Collections created by other people"),
         ),
         default="ALL",
+        update=lambda self, context: (
+            search.search_update(self, context)
+            if context.window_manager.blenderkitUI.asset_type == "COLLECTION"
+            else None
+        ),
+    )
+    collection_order: EnumProperty(  # type: ignore[valid-type]
+        name="Order",
+        description="Order of the collections",
+        items=(
+            ("-created", "Newest", "Sort collections from newest to oldest."),
+            ("created", "Oldest", "Sort collections from oldest to newest."),
+            (
+                "-modified",
+                "▼ Updated",
+                "Sort collections from most recently updated to least.",
+            ),
+            (
+                "modified",
+                "▲ Updated",
+                "Sort collections from least recently updated to most.",
+            ),
+        ),
+        default="-modified",
         update=lambda self, context: (
             search.search_update(self, context)
             if context.window_manager.blenderkitUI.asset_type == "COLLECTION"
