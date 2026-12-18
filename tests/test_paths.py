@@ -237,6 +237,37 @@ class TestExtractFilenameFromUrl(unittest.TestCase):
             )
 
 
+class TestGetResFile(unittest.TestCase):
+    def test_no_downloadable_file(self):
+        for files in ([], [{"fileType": "thumbnail"}]):
+            for resolution in ("blend", "resolution_2K"):
+                with self.subTest(files=files, resolution=resolution):
+                    self.assertEqual(
+                        paths.get_res_file({"files": files}, resolution),
+                        (None, resolution),
+                    )
+
+    def test_download_filepaths_empty_without_downloadable_file(self):
+        asset_data = {"name": "Chair", "id": "1", "assetType": "model", "files": []}
+        with mock.patch.object(paths, "get_download_dirs", return_value=[]):
+            self.assertEqual(paths.get_download_filepaths(asset_data), [])
+
+    def test_fallbacks(self):
+        thumbnail = {"fileType": "thumbnail"}
+        blend = {"fileType": "blend"}
+        zip_file = {"fileType": "zip_file"}
+        res_1k = {"fileType": "resolution_1K"}
+        for files, expected in (
+            ([thumbnail, blend], (blend, "blend")),
+            ([thumbnail, zip_file], (zip_file, "zip_file")),
+            ([blend, res_1k], (res_1k, "resolution_1K")),
+        ):
+            with self.subTest(files=files):
+                self.assertEqual(
+                    paths.get_res_file({"files": files}, "resolution_2K"), expected
+                )
+
+
 class _FakeAssetLibrary:
     """Minimal stand-in for a Blender asset library entry."""
 
