@@ -478,6 +478,7 @@ def modal_inside(self, context, event):
         return {"PASS_THROUGH"}
 
     self.mouse_x, self.mouse_y = self._event_coords_in_active_region(event)
+    self.shift_pressed = event.shift
     if self.handle_widget_events(event):
         return {"RUNNING_MODAL"}
 
@@ -929,17 +930,28 @@ def set_thumb_check(
     return loaded
 
 
-def collection_click_mode() -> str:
-    """Return how a click opens a collection: "MINI_BAR" or "SEARCH"."""
+def collection_click_mode(shift: bool = False) -> str:
+    """Return how a click opens a collection.
+
+    Args:
+        shift: Whether Shift is held, which opens it the other way than the
+            preference says.
+
+    Returns:
+        "MINI_BAR" or "SEARCH".
+    """
     preferences = bpy.context.preferences.addons[_ADDON_PACKAGE].preferences
-    return getattr(preferences, "collection_click", "MINI_BAR")
+    mode = getattr(preferences, "collection_click", "MINI_BAR")
+    if shift:
+        return "MINI_BAR" if mode == "SEARCH" else "SEARCH"
+    return mode
 
 
 def collection_click_help() -> str:
     """Return the tooltip hint telling what clicking a collection tile does."""
     if collection_click_mode() == "SEARCH":
-        return "Click to show the assets of this collection"
-    return "Click to open the collection, drag its assets into the scene"
+        return "Click to list the assets, Shift+click for the mini asset bar"
+    return "Click to open the collection, Shift+click to list its assets"
 
 
 class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
@@ -950,6 +962,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
     bl_description = "Blendkit asset bar refresh"
     bl_options = {"REGISTER"}
     instances: list["BlenderKitAssetBarOperator"] = []
+    shift_pressed = False  # Shift state of the event the widgets are handling
     _requested_rows_override: Optional[int]
 
     do_search: BoolProperty(  # type: ignore[valid-type]
@@ -4786,7 +4799,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         Args:
             widget: The badge, carrying ``asset_index`` of its tile.
         """
-        self.open_collection(widget.asset_index)
+        self.open_collection(
+            widget.asset_index, mode=collection_click_mode(self.shift_pressed)
+        )
 
     def style_collection_button(
         self, asset_button: Any, asset_data: dict, thumb_loaded: bool
@@ -4916,7 +4931,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 self.search_by_author(search_index)
                 return
             if asset_collections.is_collection(asset_data):
-                self.open_collection(search_index)
+                self.open_collection(
+                    search_index, mode=collection_click_mode(self.shift_pressed)
+                )
                 return
             if asset_data.get("structure") == "variant_parent":
                 self.show_variant_picker(SimpleNamespace(asset_index=search_index))

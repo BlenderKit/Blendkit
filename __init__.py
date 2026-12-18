@@ -2715,7 +2715,7 @@ In this case you should also set path to your system CA bundle containing proxy'
                 "Clicking a collection shows its assets as results in the asset bar",
             ),
         ),
-        description="What happens when you click a collection in the asset bar",
+        description="What happens when you click a collection in the asset bar. Shift+click does the other",
         default="MINI_BAR",
         update=utils.save_prefs,
     )

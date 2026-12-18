@@ -504,6 +504,48 @@ class TestCollectionPrice(unittest.TestCase):
         self.assertEqual(self.label(price="12.00", canEdit=True), "\u2713")
 
 
+class TestCollectionClick(unittest.TestCase):
+    def click(self, preference, shift, badge=False):
+        """Click a collection tile, or its badge; return the mode it opens in."""
+        tile = asset_collections.make_tile({"uuid": "c1", "title": "Chairs"})
+        preferences = SimpleNamespace(collection_click=preference)
+        context = SimpleNamespace(
+            preferences=SimpleNamespace(
+                addons={
+                    asset_bar_op._ADDON_PACKAGE: SimpleNamespace(
+                        preferences=preferences
+                    )
+                }
+            ),
+            window_manager=SimpleNamespace(
+                blenderkitUI=SimpleNamespace(dragging=False)
+            ),
+        )
+        owner = SimpleNamespace(
+            shift_pressed=shift, scroll_offset=2, open_collection=Mock()
+        )
+        op = asset_bar_op.BlenderKitAssetBarOperator
+        with (
+            patch.object(asset_bar_op.bpy, "context", context),
+            patch.object(search, "get_search_results", return_value=[{}, {}, tile]),
+        ):
+            if badge:
+                op.open_collection_from_badge(owner, SimpleNamespace(asset_index=2))
+            else:
+                op.drag_drop_asset(owner, SimpleNamespace(button_index=0))
+        owner.open_collection.assert_called_once()
+        self.assertEqual(owner.open_collection.call_args.args, (2,))
+        return owner.open_collection.call_args.kwargs["mode"]
+
+    def test_shift_click_opens_the_other_way(self):
+        for badge in (False, True):
+            with self.subTest(badge=badge):
+                self.assertEqual(self.click("MINI_BAR", False, badge), "MINI_BAR")
+                self.assertEqual(self.click("MINI_BAR", True, badge), "SEARCH")
+                self.assertEqual(self.click("SEARCH", False, badge), "SEARCH")
+                self.assertEqual(self.click("SEARCH", True, badge), "MINI_BAR")
+
+
 class TestCollectionMiniBarOpening(unittest.TestCase):
     def setUp(self):
         self.tile = asset_collections.make_tile({"uuid": "c1", "title": "Chairs"})
