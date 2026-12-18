@@ -590,8 +590,6 @@ def handle_task(task: client_tasks.Task):
         return upload.handle_asset_metadata_upload(task)
 
     # HANDLE SEARCH (candidate to be a function)
-    if task.task_type == "search" and asset_collections.owns_search_task(task.task_id):
-        return asset_collections.handle_search_task(task)
     if task.task_type == "search":
         if task.status == "finished":
             return search.handle_search_task(task)
@@ -672,10 +670,14 @@ def handle_task(task: client_tasks.Task):
     if task.task_type == "ratings/get_bookmarks":
         return ratings_utils.handle_get_bookmarks_task(task)
 
+    # HANDLE COLLECTIONS
+    if task.task_type == asset_collections.TASK_SEARCH_ASSETS:
+        return asset_collections.handle_search_assets_task(task)
+    if task.task_type in asset_collections.REQUEST_TASKS:
+        return asset_collections.handle_request_task(task)
+
     # HANDLE NONBLOCKING_REQUEST
     if task.task_type == "wrappers/nonblocking_request":
-        if asset_collections.handle_request_task(task):
-            return
         return utils.handle_nonblocking_request_task(task)
 
     # BKCLIENTJS - Download from web

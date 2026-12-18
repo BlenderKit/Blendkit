@@ -25,11 +25,18 @@ def collection(**extra):
     return data
 
 
-def request_task(url, result=None, status="finished", method="GET", message=""):
+def request_task(
+    url,
+    result=None,
+    status="finished",
+    method="GET",
+    message="",
+    task_type=asset_collections.TASK_LIST,
+):
     return client_tasks.Task(
         data={"url": url, "method": method},
         app_id="1",
-        task_type="wrappers/nonblocking_request",
+        task_type=task_type,
         status=status,
         result=result,
         message=message,
@@ -85,21 +92,14 @@ class TestTiles(CollectionStateTest):
 
 
 class TestEndpoints(unittest.TestCase):
-    def test_split_urls(self):
+    def test_collection_uuid_of_urls(self):
         base = asset_collections.collections_url()
-        self.assertEqual(
-            asset_collections._endpoint(f"{base}?scope=mine"), ("", "list")
-        )
-        self.assertEqual(
-            asset_collections._endpoint(f"{base}{UUID}/items/?page=2"),
-            (UUID, "items"),
-        )
-        self.assertEqual(
-            asset_collections._endpoint(f"{base}{UUID}/preview/"), (UUID, "preview")
-        )
-        self.assertIsNone(
-            asset_collections._endpoint("https://example.com/api/v1/search/")
-        )
+        for path, uuid in (
+            ("?scope=mine", ""),
+            (f"{UUID}/items/?page=2", UUID),
+            (f"{UUID}/preview/", UUID),
+        ):
+            self.assertEqual(asset_collections._collection_uuid(base + path), uuid)
 
     def test_next_page_stays_on_configured_server(self):
         url = asset_collections._same_server_url(
@@ -110,9 +110,31 @@ class TestEndpoints(unittest.TestCase):
             url, asset_collections.collections_url("x/items/?page=2&page_size=100")
         )
 
-    def test_other_requests_are_not_handled(self):
-        task = request_task("https://example.com/api/v1/assets/1/", {})
-        self.assertFalse(asset_collections.handle_request_task(task))
+    def test_requests_tell_the_client_their_task_type(self):
+        with patch.object(
+            asset_collections.client_lib, "nonblocking_request"
+        ) as request:
+            asset_collections.set_bookmark(UUID, True)
+        self.assertEqual(request.call_args.args[1], "PUT")
+        self.assertEqual(
+            request.call_args.kwargs["task_type"], asset_collections.TASK_BOOKMARK
+        )
+
+    def test_asset_search_has_its_own_task_type(self):
+        with (
+            patch.object(
+                asset_collections.client_lib,
+                "asset_search",
+                return_value={"task_id": "t1"},
+            ) as asset_search,
+            patch.dict(asset_collections.search_task_collections, clear=True),
+        ):
+            asset_collections._search_assets(UUID)
+            self.assertEqual(asset_collections.search_task_collections, {"t1": UUID})
+        self.assertEqual(
+            asset_search.call_args.args[0].task_type,
+            asset_collections.TASK_SEARCH_ASSETS,
+        )
 
 
 class TestListing(CollectionStateTest):
@@ -297,7 +319,7 @@ class TestListing(CollectionStateTest):
             message="Could not load collections: 401",
         )
         with patch.object(asset_collections.reports, "add_report") as report:
-            self.assertTrue(asset_collections.handle_request_task(task))
+            asset_collections.handle_request_task(task)
         report.assert_called_once_with("Could not load collections: 401", type="ERROR")
         self.assertEqual(self.step["search_results"], [])
         self.assertFalse(self.step["is_searching"])
@@ -319,7 +341,9 @@ class TestCovers(CollectionStateTest):
     def test_empty_collection_shows_not_available(self):
         asset_collections.make_tile(collection())
         task = request_task(
-            asset_collections.collections_url(f"{UUID}/preview/"), {"assets": []}
+            asset_collections.collections_url(f"{UUID}/preview/"),
+            {"assets": []},
+            task_type=asset_collections.TASK_PREVIEW,
         )
         asset_collections.handle_request_task(task)
         tile = asset_collections.tiles[UUID]
@@ -339,7 +363,7 @@ class TestCollectionAssets(CollectionStateTest):
         return client_tasks.Task(
             data={},
             app_id="1",
-            task_type="search",
+            task_type=asset_collections.TASK_SEARCH_ASSETS,
             task_id=task_id,
             status="finished",
             result={"results": results, "next": next_url, "count": len(results)},
@@ -358,11 +382,13 @@ class TestCollectionAssets(CollectionStateTest):
         ):
             asset_collections.load_assets(self.tile(), ready)
             search_assets.assert_called_once_with(UUID)
-            asset_collections.handle_search_task(
+            asset_collections.handle_search_assets_task(
                 self.search_task("t1", [{"id": "a"}, {"id": "b"}], "next-page")
             )
             search_assets.assert_called_with(UUID, "next-page")
-            asset_collections.handle_search_task(self.search_task("t2", [{"id": "c"}]))
+            asset_collections.handle_search_assets_task(
+                self.search_task("t2", [{"id": "c"}])
+            )
             ready.assert_not_called()
             asset_collections.handle_request_task(
                 request_task(
@@ -374,6 +400,7 @@ class TestCollectionAssets(CollectionStateTest):
                         ],
                         "next": None,
                     },
+                    task_type=asset_collections.TASK_ITEMS,
                 )
             )
         tile, assets = ready.call_args.args
@@ -395,11 +422,11 @@ class TestCollectionAssets(CollectionStateTest):
         ):
             asset_collections.load_assets(self.tile(), Mock())
             asset_collections.search_task_collections["t1"] = UUID
-            asset_collections.handle_search_task(
+            asset_collections.handle_search_assets_task(
                 client_tasks.Task(
                     data={},
                     app_id="1",
-                    task_type="search",
+                    task_type=asset_collections.TASK_SEARCH_ASSETS,
                     task_id="t1",
                     status="error",
                     message="Search failed",

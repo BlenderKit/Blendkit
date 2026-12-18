@@ -16,6 +16,9 @@ bk_logger = logging.getLogger(__name__)
 _PRICE_CACHE: dict[str, tuple[float, dict]] = {}
 _PRICE_CACHE_TTL_SEC = 300.0  # 5 minutes is plenty for session-level reuse
 
+# The server rejects price lookups of more version UUIDs (MAX_BULK_PRICE_UUIDS).
+_MAX_UUIDS_PER_REQUEST = 100
+
 
 def _cache_get(uuid: str) -> Optional[dict]:
     entry = _PRICE_CACHE.get(uuid)
@@ -51,6 +54,35 @@ def _normalize_version_uuid_list(values: Optional[Iterable[str]]) -> List[str]:
     return normalized
 
 
+def _fetch_prices(
+    version_uuids: list[str], timeout: Tuple[float, float]
+) -> Optional[list[dict]]:
+    """Fetch prices of up to ``_MAX_UUIDS_PER_REQUEST`` asset versions.
+
+    Args:
+        version_uuids: Version UUIDs to look up.
+        timeout: Connect and read timeout in seconds.
+
+    Returns:
+        An entry per version the server has a price for; None if it refused.
+    """
+    headers = utils.get_simple_headers()
+    headers.setdefault("Content-Type", "application/json")
+    response = client_lib.blocking_request(
+        f"{paths.BLENDKIT_API}/cart/request-price-bulk/",
+        "POST",
+        headers,
+        json_data={"version_uuids": version_uuids},
+        timeout=timeout,
+    )
+    if response.status_code != 200:
+        bk_logger.warning(
+            "Price lookup failed (%s): %s", response.status_code, response.text[:200]
+        )
+        return None
+    return response.json() or []
+
+
 def query_user_price(
     version_uuids: list[str] = [],
     page_size: int = 15,
@@ -80,31 +112,23 @@ def query_user_price(
         cached = _cache_get(vu)
         if cached is None:
             fresh_uuids.append(vu)
-        else:
+        elif cached:  # empty for versions without a price
             cached_results.append(cached)
 
     fetched_results: list[dict] = []
-    if fresh_uuids:
-        payload: dict = {"version_uuids": fresh_uuids}
-        url = f"{paths.BLENDKIT_API}/cart/request-price-bulk/"
+    for start in range(0, len(fresh_uuids), _MAX_UUIDS_PER_REQUEST):
+        batch = fresh_uuids[start : start + _MAX_UUIDS_PER_REQUEST]
+        entries = _fetch_prices(batch, timeout)
+        if entries is None:
+            break  # keep the prices we have, the next search tries again
+        bk_logger.debug("Fetched price for %d version UUIDs", len(entries))
+        fetched_results.extend(entries)
 
-        headers = utils.get_simple_headers()
-        headers.setdefault("Content-Type", "application/json")
-        response = client_lib.blocking_request(
-            url,
-            "POST",
-            headers,
-            json_data=payload,
-            timeout=timeout,
-        )
-        fetched_results = response.json() or []
-        bk_logger.debug("Fetched price for %d version UUIDs", len(fetched_results))
-
-        for entry in fetched_results:
-            version_uuid = entry.get("versionUuid")
-            if not version_uuid:
-                continue
-            _cache_put(str(version_uuid), entry)
+        # Remember versions without a price too, or every further page of
+        # results would ask for them again.
+        by_uuid = {str(entry.get("versionUuid")): entry for entry in entries}
+        for version_uuid in batch:
+            _cache_put(version_uuid, by_uuid.get(version_uuid, {}))
 
     # Merge cached + fetched for the caller; order doesn't matter.
     merged = []

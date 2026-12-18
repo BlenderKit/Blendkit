@@ -754,9 +754,13 @@ def nonblocking_request(
     headers: Optional[dict] = None,
     json_data: Optional[dict] = None,
     messages: Optional[dict] = None,
+    task_type: str = "",
 ) -> requests.Response:
     """Make non-blocking HTTP request through Blendkit-Client.
     This function will return ASAP, not returning any actual data.
+
+    The response is reported as a task of type ``task_type``, or
+    "wrappers/nonblocking_request" when empty.
     """
     if headers is None:
         headers = {}
@@ -771,6 +775,8 @@ def nonblocking_request(
     data = ensure_minimal_data(data)
     if json_data is not None:
         data["json"] = json_data
+    if task_type:
+        data["task_type"] = task_type
     with requests.Session() as session:
         return session.get(
             f"{get_base_url()}/wrappers/nonblocking_request",

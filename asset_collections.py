@@ -64,6 +64,15 @@ MAX_ITEMS = 500
 COVERS_DIR = f"{ASSET_TYPE}_search"
 ASSETS_DIR = f"{ASSET_TYPE}_assets_search"
 
+# Types of the tasks the Client reports for this module's requests.
+TASK_LIST = "collections/list"
+TASK_PREVIEW = "collections/preview"
+TASK_ITEMS = "collections/items"
+TASK_BOOKMARK = "collections/bookmark"
+REQUEST_TASKS = (TASK_LIST, TASK_PREVIEW, TASK_ITEMS, TASK_BOOKMARK)
+# Search for the assets of an opened collection.
+TASK_SEARCH_ASSETS = "collections/search_assets"
+
 # Collection tiles by collection uuid.
 tiles: dict[str, dict] = {}
 # Loading state of the listing that is being fetched.
@@ -105,32 +114,26 @@ def _same_server_url(next_url: str, path: str) -> str:
     return collections_url(f"{path}?{query}")
 
 
-def _request(url: str, method: str = "GET", error: str = "") -> None:
+def _request(url: str, task_type: str, method: str = "GET", error: str = "") -> None:
     client_lib.nonblocking_request(
         url,
         method,
         messages={"error": error or "Collections request failed", "success": ""},
+        task_type=task_type,
     )
 
 
-def _endpoint(url: str) -> Optional[tuple[str, str]]:
-    """Split a collections API URL into the collection uuid and the action.
+def _collection_uuid(url: str) -> str:
+    """Return the uuid of the collection a collections API URL belongs to.
 
     Args:
         url: Request URL.
 
     Returns:
-        ``(uuid, action)``; uuid is empty for the listing. None for URLs that
-        are not collections API requests.
+        The uuid; empty for the listing.
     """
-    marker = "/api/v1/collections/"
     url_path = urllib.parse.urlparse(url).path
-    if marker not in url_path:
-        return None
-    parts = [part for part in url_path.split(marker, 1)[1].split("/") if part]
-    if not parts:
-        return "", "list"
-    return parts[0], parts[1] if len(parts) > 1 else "detail"
+    return url_path.partition("/collections/")[2].split("/")[0]
 
 
 # -----------------------------------------------------------------------------
@@ -198,7 +201,9 @@ def is_collection(asset_data: Optional[dict]) -> bool:
     return (
         bool(asset_data)
         and asset_data.get("assetType") == ASSET_TYPE
-        # The asset bar adds placeholders of the tab's type while loading.
+        # Not about the cover: "placeholder" marks the empty "Loading..." tiles
+        # the asset bar adds while the next page of results loads. They have
+        # the tab's asset type, but no id or data yet.
         and not asset_data.get("placeholder")
     )
 
@@ -316,7 +321,7 @@ def search_collections(history_step: dict, get_next: bool = False) -> None:
         }
     )
     history_step["is_searching"] = True
-    _request(url, error="Could not load collections")
+    _request(url, TASK_LIST, error="Could not load collections")
 
 
 def _order() -> str:
@@ -434,6 +439,7 @@ def _handle_list(task: client_tasks.Task) -> None:
         if str(tile["thumbnail_small"]).endswith(".pending"):
             _request(
                 collections_url(f"{tile['id']}/preview/"),
+                TASK_PREVIEW,
                 error="Could not load collection preview",
             )
 
@@ -544,6 +550,7 @@ def load_assets(tile: dict, on_ready: ReadyCallback) -> None:
     _search_assets(uuid)
     _request(
         collections_url(f"{uuid}/items/?page_size={ITEMS_PAGE_SIZE}"),
+        TASK_ITEMS,
         error="Could not load collection",
     )
     reports.add_report(f"Opening {tile['displayName']}...")
@@ -572,21 +579,17 @@ def _search_assets(uuid: str, next_url: str = "") -> None:
         is_validator=utils.profile_is_validator(),
         history_id="",
         search_order_by="default",
+        task_type=TASK_SEARCH_ASSETS,
     )
     response = client_lib.asset_search(search_data)
     search_task_collections[response["task_id"]] = uuid
 
 
-def owns_search_task(task_id: str) -> bool:
-    """Return True when the search task loads the assets of a collection."""
-    return task_id in search_task_collections
-
-
-def handle_search_task(task: client_tasks.Task) -> None:
+def handle_search_assets_task(task: client_tasks.Task) -> None:
     """Collect a page of a collection's assets.
 
     Args:
-        task: Search task started by ``load_assets``.
+        task: Task of type ``TASK_SEARCH_ASSETS`` started by ``load_assets``.
     """
     if task.status not in ("finished", "error"):
         return
@@ -627,6 +630,7 @@ def _handle_items(uuid: str, task: client_tasks.Task) -> None:
     if next_url:
         _request(
             _same_server_url(next_url, f"{uuid}/items/"),
+            TASK_ITEMS,
             error="Could not load collection",
         )
         return
@@ -718,6 +722,7 @@ def set_bookmark(uuid: str, bookmarked: bool) -> None:
     """
     _request(
         collections_url(f"{uuid}/bookmark/"),
+        TASK_BOOKMARK,
         "PUT" if bookmarked else "DELETE",
         error="Could not change collection bookmark",
     )
@@ -740,25 +745,19 @@ def set_bookmark(uuid: str, bookmarked: bool) -> None:
 # -----------------------------------------------------------------------------
 
 
-def handle_request_task(task: client_tasks.Task) -> bool:
-    """Handle a finished nonblocking request made by this module.
+def handle_request_task(task: client_tasks.Task) -> None:
+    """Handle a finished request to the collections API.
 
     Args:
-        task: Task of type ``wrappers/nonblocking_request``.
-
-    Returns:
-        True when the task belonged to a collections request.
+        task: Task of one of the ``REQUEST_TASKS`` types.
     """
-    data = task.data if isinstance(task.data, dict) else {}
-    endpoint = _endpoint(data.get("url", ""))
-    if endpoint is None:
-        return False
     if task.status not in ("finished", "error"):
-        return True
-    uuid, action = endpoint
+        return
+    data = task.data if isinstance(task.data, dict) else {}
+    uuid = _collection_uuid(data.get("url", ""))
     if task.status == "error":
         bk_logger.warning("Collections request failed: %s", task.message)
-        if action == "list":
+        if task.task_type == TASK_LIST:
             history_step = search.get_history_step(listing.get("step_id", ""))
             if history_step is not None and not listing.get("get_next"):
                 _fill_step(history_step, [], {"results": [], "count": 0})
@@ -766,28 +765,27 @@ def handle_request_task(task: client_tasks.Task) -> bool:
                 history_step["is_searching"] = False
             listing.clear()
             reports.add_report(task.message, type="ERROR")
-        elif action == "items":
+        elif task.task_type == TASK_ITEMS:
             _fail(uuid, task.message)
-        elif action == "bookmark":
+        elif task.task_type == TASK_BOOKMARK:
             reports.add_report(task.message, type="ERROR")
-        elif action == "preview":
+        elif task.task_type == TASK_PREVIEW:
             _cover_ready(uuid, f"{uuid}.none", "", False)
-        return True
+        return
 
-    if action == "list":
+    if task.task_type == TASK_LIST:
         _handle_list(task)
-    elif action == "preview":
+    elif task.task_type == TASK_PREVIEW:
         _handle_preview(uuid, task)
-    elif action == "items":
+    elif task.task_type == TASK_ITEMS:
         _handle_items(uuid, task)
-    elif action == "bookmark":
+    elif task.task_type == TASK_BOOKMARK:
         method = str(data.get("method", "")).upper()
         reports.add_report(
             "Collection bookmarked"
             if method == "PUT"
             else "Collection bookmark removed"
         )
-    return True
 
 
 # -----------------------------------------------------------------------------

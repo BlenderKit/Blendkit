@@ -333,7 +333,7 @@ def asset_type_callback(self, context):
         getattr(prefs, "experimental_features", False),
         getattr(prefs, "author_tab", False),
         # Icon ids change when the icons are loaded again.
-        icons.icons_generation(),
+        icons.icons_load_count,
     )
     if key == _asset_type_enum_cache_key and _asset_type_enum_items:
         return _asset_type_enum_items

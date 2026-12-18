@@ -35,12 +35,12 @@ class TestAssetTypeIcons(unittest.TestCase):
 
     def test_reloaded_icons_refresh_the_cached_items(self):
         with patch.dict(icons.icon_collections, {"main": FakeIcons(1)}):
-            with patch.object(icons, "_generation", [1]):
+            with patch.object(icons, "icons_load_count", 1):
                 first = self.printable_icon()
                 self.assertEqual(self.printable_icon(), first)  # cached
             # The add-on registered again: new icon ids.
             icons.icon_collections["main"] = FakeIcons(2)
-            with patch.object(icons, "_generation", [2]):
+            with patch.object(icons, "icons_load_count", 2):
                 second = self.printable_icon()
         self.assertNotEqual(second, first)
         self.assertEqual(second, FakeIcons(2)["asset_type_printable"].icon_id)

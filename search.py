@@ -36,6 +36,7 @@ from bpy.types import Operator
 from requests.exceptions import RequestException
 
 from . import (
+    asset_collections,
     categories,
     client_lib,
     client_tasks,
@@ -2037,8 +2038,6 @@ def search(get_next=False, query=None, author_id=""):
     if ui_props.asset_type == "COLLECTION" and not query:
         # The Collections tab lists collections, not assets. A collection
         # opened as results is left behind by a new collection search.
-        from . import asset_collections
-
         if not get_next:
             filters = [
                 f

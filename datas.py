@@ -72,6 +72,7 @@ class SearchData:
     search_order_by: str = (
         "default"  # mirrors ui_props.search_order_by; used for client-side post-sort
     )
+    task_type: str = ""  # type of the reported task; the Client uses "search" if empty
 
 
 @dataclasses.dataclass

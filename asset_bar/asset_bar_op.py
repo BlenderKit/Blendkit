@@ -74,6 +74,11 @@ MAX_MANUFACTURER_LABEL_LEN = 17
 # Maximum label length for generic active filter chips (term + value)
 MAX_FILTER_LABEL_LEN = 24
 
+# Curled top-left corner of collection tiles: share of the tile it covers,
+# and where the item count sits in it (fractions of the corner image).
+COLLECTION_CORNER_SIZE = 0.46
+COLLECTION_CORNER_TEXT_CENTER = (0.2, 0.21)
+
 THUMBNAIL_TYPES = [
     "THUMBNAIL",
     "PHOTO",
@@ -928,12 +933,6 @@ def collection_click_mode() -> str:
     """Return how a click opens a collection: "MINI_BAR" or "SEARCH"."""
     preferences = bpy.context.preferences.addons[_ADDON_PACKAGE].preferences
     return getattr(preferences, "collection_click", "MINI_BAR")
-
-
-# Curled top-left corner of collection tiles: share of the tile it covers,
-# and where the item count sits in it (fractions of the corner image).
-COLLECTION_CORNER_SIZE = 0.46
-COLLECTION_CORNER_TEXT_CENTER = (0.2, 0.21)
 
 
 def collection_click_help() -> str:
