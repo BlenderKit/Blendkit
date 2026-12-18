@@ -106,6 +106,7 @@ if "bpy" in locals():
     search_price = reload(search_price)
     search = reload(search)
     asset_collections = reload(asset_collections)
+    collection_membership = reload(collection_membership)
     tasks_queue = reload(tasks_queue)
     thumbnail_queue = reload(thumbnail_queue)
     ui = reload(ui)
@@ -155,6 +156,7 @@ else:
     from .asset_bar import asset_bar_op
     from .asset_bar import asset_drag_op
     from . import asset_collections
+    from . import collection_membership
     from . import asset_inspector
     from . import autothumb
     from . import bg_blender
@@ -823,6 +825,14 @@ class BlenderKitUIProps(PropertyGroup):
     )
     reply_id: IntProperty(
         name="Reply Id", description="Active comment id to reply to", default=0
+    )
+
+    new_collection_title: StringProperty(
+        name="New Collection",
+        description="Name of the new collection",
+        default="",
+        maxlen=200,
+        options={"SKIP_SAVE"},
     )
 
     # Add search_keywords property
@@ -3184,6 +3194,7 @@ def register():
     tasks_queue.register()
     asset_bar_op.register()
     asset_collections.register()
+    collection_membership.register()
     asset_drag_op.register()
     disclaimer_op.register()
     warning_dialog.register()
@@ -3235,6 +3246,7 @@ def unregister():
     tasks_queue.unregister()
     asset_bar_op.unregister()
     asset_collections.unregister()
+    collection_membership.unregister()
     asset_drag_op.unregister()
     disclaimer_op.unregister()
     warning_dialog.unregister()

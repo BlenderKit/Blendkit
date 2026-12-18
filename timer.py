@@ -36,6 +36,7 @@ from . import (
     client_lib,
     client_tasks,
     client_thread,
+    collection_membership,
     comments_utils,
     disclaimer_op,
     download,
@@ -675,6 +676,8 @@ def handle_task(task: client_tasks.Task):
         return asset_collections.handle_search_assets_task(task)
     if task.task_type in asset_collections.REQUEST_TASKS:
         return asset_collections.handle_request_task(task)
+    if task.task_type in collection_membership.REQUEST_TASKS:
+        return collection_membership.handle_request_task(task)
 
     # HANDLE NONBLOCKING_REQUEST
     if task.task_type == "wrappers/nonblocking_request":

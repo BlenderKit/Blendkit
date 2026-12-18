@@ -46,6 +46,7 @@ from . import (
     autothumb,
     categories,
     client_lib,
+    collection_membership,
     comments_utils,
     datas,
     download,
@@ -3021,6 +3022,7 @@ def draw_asset_context_menu(
             "wm.blenderkit_bookmark_asset", text=text, icon_value=pcoll[icon].icon_id
         )
         op.asset_id = asset_data["id"]
+        collection_membership.draw_button(layout, asset_data)
 
     if from_panel and asset_data.get("assetType") != "author":
         op = layout.operator(
@@ -4695,6 +4697,8 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
             ratings_utils.ensure_rating(self.asset_id)
             # pre-fill ratings
             self.prefill_ratings()
+            if collection_membership.can_collect(asset_data):
+                collection_membership.load(asset_data["assetBaseId"])
 
         user_preferences = bpy.context.preferences.addons[__package__].preferences
         if (

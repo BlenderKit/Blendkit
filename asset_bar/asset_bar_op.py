@@ -947,13 +947,6 @@ def collection_click_mode(shift: bool = False) -> str:
     return mode
 
 
-def collection_click_help() -> str:
-    """Return the tooltip hint telling what clicking a collection tile does."""
-    if collection_click_mode() == "SEARCH":
-        return "Click to list the assets, Shift+click for the mini asset bar"
-    return "Click to open the collection, Shift+click to list its assets"
-
-
 class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
     """Blendkit Asset Bar Operator."""
 
@@ -4106,10 +4099,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             self.author_about_me.text = about_text
             self.author_about_me.visible = True
 
-            if is_collection:
-                # The tooltip image is the collection cover, set above.
-                self.tooltip_image_help.text = collection_click_help()
-            else:
+            # Collections show their cover, set above.
+            if not is_collection:
                 # Set tooltip image to gravatar
                 author_id = int(
                     asset_data.get("id", asset_data.get("author", {}).get("id", 0))
@@ -4122,7 +4113,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                     self.tooltip_image.set_image(img_path)
                 self.tooltip_image.set_image_colorspace("")
                 self.tooltip_image_help.text = "Click to search assets by this author"
-            self.tooltip_image_help.visible = True
+                self.tooltip_image_help.visible = True
 
             # Hide widgets that don't apply to authors
             self.gravatar_image.visible = False
@@ -4335,8 +4326,11 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
         self.tooltip_panel.set_location(tooltip_x, tooltip_y)
         self.tooltip_panel.layout_widgets()
-        # show bookmark button - always on mouse enter (but not for authors)
-        if getattr(widget, "bookmark_button", None) and not is_author:
+        # show bookmark button - always on mouse enter (but not for authors and
+        # the user's own collections)
+        if getattr(widget, "bookmark_button", None) and (
+            is_asset_tile(asset_data) or asset_collections.can_bookmark(asset_data)
+        ):
             widget.bookmark_button.visible = True
 
     def exit_button(self, widget):
@@ -4355,8 +4349,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             bpy.context.window.cursor_set("DEFAULT")
         # hide bookmark button - only when Not bookmarked
         # make sure to transfer some data, to prevent missing attribute
-        widget.bookmark_button.asset_index = widget.button_index
-        widget.author_button.asset_index = widget.button_index
+        asset_index = widget.button_index + self.scroll_offset
+        widget.bookmark_button.asset_index = asset_index
+        widget.author_button.asset_index = asset_index
         self.update_bookmark_icon(widget.bookmark_button)
 
     def bookmark_asset(self, widget):
@@ -4372,6 +4367,12 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
         sr = search.get_search_results()
         asset_data = sr[widget.asset_index]  # + self.scroll_offset]
+        if asset_collections.can_bookmark(asset_data):
+            uuid = asset_data["id"]
+            asset_collections.set_bookmark(
+                uuid, not asset_collections.is_bookmarked(uuid)
+            )
+            return
         if not is_asset_tile(asset_data):
             return
 
@@ -5047,6 +5048,11 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             self.search_in_category(self.active_index)
             return True
 
+        if event.type == "B" and self.active_index > -1:
+            sr = search.get_search_results()
+            if asset_collections.can_bookmark(sr[self.active_index]):
+                self.bookmark_asset(SimpleNamespace(asset_index=self.active_index))
+                return True
         if event.type == "B" and self.active_index > -1 and not _is_author_active:
             sr = search.get_search_results()
             asset_data = sr[self.active_index]
@@ -5270,14 +5276,19 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if asset_index >= len(sr):
             return
         asset_data = sr[asset_index]
-        if not is_asset_tile(asset_data):
+        is_collection = asset_collections.can_bookmark(asset_data)
+        if not is_asset_tile(asset_data) and not is_collection:
             bookmark_button.visible = False
             return
         if asset_data.get("placeholder") or "id" not in asset_data:
             bookmark_button.visible = False
             return
-        rating = ratings_utils.get_rating_local(asset_data["id"])
-        if rating is not None and rating.bookmarks == 1:
+        if is_collection:
+            bookmarked = asset_collections.is_bookmarked(asset_data["id"])
+        else:
+            rating = ratings_utils.get_rating_local(asset_data["id"])
+            bookmarked = rating is not None and rating.bookmarks == 1
+        if bookmarked:
             icon = "bookmark_full.png"
             visible = True
         else:

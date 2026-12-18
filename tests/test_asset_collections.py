@@ -92,17 +92,17 @@ class TestTiles(CollectionStateTest):
 
 
 class TestEndpoints(unittest.TestCase):
-    def test_collection_uuid_of_urls(self):
+    def testcollection_uuid_of_urls(self):
         base = asset_collections.collections_url()
         for path, uuid in (
             ("?scope=mine", ""),
             (f"{UUID}/items/?page=2", UUID),
             (f"{UUID}/preview/", UUID),
         ):
-            self.assertEqual(asset_collections._collection_uuid(base + path), uuid)
+            self.assertEqual(asset_collections.collection_uuid(base + path), uuid)
 
     def test_next_page_stays_on_configured_server(self):
-        url = asset_collections._same_server_url(
+        url = asset_collections.same_server_url(
             "http://internal/api/v1/collections/x/items/?page=2&page_size=100",
             "x/items/",
         )
@@ -111,9 +111,13 @@ class TestEndpoints(unittest.TestCase):
         )
 
     def test_requests_tell_the_client_their_task_type(self):
-        with patch.object(
-            asset_collections.client_lib, "nonblocking_request"
-        ) as request:
+        with (
+            patch.object(
+                asset_collections.client_lib, "nonblocking_request"
+            ) as request,
+            patch.object(asset_collections, "update_asset_bars"),
+            patch.object(asset_collections, "bookmarked_uuids", set()),
+        ):
             asset_collections.set_bookmark(UUID, True)
         self.assertEqual(request.call_args.args[1], "PUT")
         self.assertEqual(
@@ -167,6 +171,7 @@ class TestListing(CollectionStateTest):
                 asset_collections.utils, "user_logged_in", return_value=logged_in
             ),
             patch.object(asset_collections, "_request") as request,
+            patch.object(asset_collections, "load_bookmarked") as self.load_bookmarked,
             patch.object(asset_collections.reports, "add_report"),
         ):
             asset_collections.search_collections(self.step, get_next=get_next)
@@ -179,6 +184,7 @@ class TestListing(CollectionStateTest):
             f"{self.base}?scope=mine&page_size=50&ordering=-modified&search=red+chairs",
         )
         self.assertTrue(self.step["is_searching"])
+        self.load_bookmarked.assert_called_once()
 
     def test_others_hides_own_collections(self):
         with patch.object(asset_collections, "my_user_id", return_value="7"):
@@ -502,6 +508,122 @@ class TestCollectionPrice(unittest.TestCase):
         self.assertEqual(self.label(price="4.99"), "$4.99")
         self.assertEqual(self.label(price="12.00", owned=True), "\u2713")
         self.assertEqual(self.label(price="12.00", canEdit=True), "\u2713")
+
+
+class TestCollectionBookmarks(CollectionStateTest):
+    OTHER = "11111111-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        super().setUp()
+        self.ui_props = SimpleNamespace(search_bookmarks=False)
+        self.step = {"search_results": []}
+        self.request = Mock()
+        self.logged_in = Mock(return_value=True)
+        wm = SimpleNamespace(blenderkitUI=self.ui_props)
+        for patcher in (
+            patch.object(asset_collections, "bookmarked_uuids", set()),
+            patch.object(asset_collections, "bookmarked_loading", None),
+            patch.object(asset_collections, "_request", self.request),
+            patch.object(asset_collections, "update_asset_bars"),
+            patch.object(asset_collections, "_open_asset_bar"),
+            patch.object(asset_collections, "my_user_id", return_value="7"),
+            patch.object(asset_collections.utils, "user_logged_in", self.logged_in),
+            patch.object(asset_collections.reports, "add_report"),
+            patch.object(
+                asset_collections.bpy, "context", SimpleNamespace(window_manager=wm)
+            ),
+            patch.object(search, "get_active_history_step", return_value=self.step),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def finish(self, task_type, result=None, **extra):
+        url = asset_collections.collections_url(f"{UUID}/bookmark/")
+        if task_type == asset_collections.TASK_BOOKMARKED:
+            url = asset_collections.collections_url("?scope=bookmarked")
+        asset_collections.handle_request_task(
+            request_task(url, result, task_type=task_type, **extra)
+        )
+
+    def test_own_collections_cannot_be_bookmarked(self):
+        own = asset_collections.make_tile(collection(ownerId=7))
+        theirs = asset_collections.make_tile(collection(ownerId=8))
+        self.assertFalse(asset_collections.can_bookmark(own))
+        self.assertTrue(asset_collections.can_bookmark(theirs))
+        self.assertFalse(asset_collections.can_bookmark({"assetType": "model"}))
+
+    def test_all_pages_of_bookmarks_are_loaded(self):
+        asset_collections.bookmarked_uuids.add("gone")
+        asset_collections.load_bookmarked()
+        self.finish(
+            asset_collections.TASK_BOOKMARKED,
+            {"results": [{"uuid": UUID}], "next": "http://x/?page=2&scope=bookmarked"},
+        )
+        self.assertIn("page=2", self.request.call_args.args[0])
+        self.finish(
+            asset_collections.TASK_BOOKMARKED,
+            {"results": [{"uuid": self.OTHER}], "next": None},
+        )
+        self.assertEqual(asset_collections.bookmarked_uuids, {UUID, self.OTHER})
+        self.logged_in.return_value = False
+        self.assertFalse(asset_collections.is_bookmarked(UUID))
+
+    def test_outdated_list_does_not_undo_a_new_bookmark(self):
+        asset_collections.load_bookmarked()
+        asset_collections.set_bookmark(UUID, True)
+        self.finish(asset_collections.TASK_BOOKMARKED, {"results": []})
+        self.assertTrue(asset_collections.is_bookmarked(UUID))
+
+    def test_refused_bookmark_is_checked_again(self):
+        asset_collections.set_bookmark(UUID, True)
+        self.finish(asset_collections.TASK_BOOKMARK, status="error", message="No")
+        self.finish(asset_collections.TASK_BOOKMARKED, {"results": []})
+        self.assertFalse(asset_collections.is_bookmarked(UUID))
+
+    def test_removed_bookmark_drops_the_tile_only_from_bookmarks(self):
+        tile = asset_collections.make_tile(collection(ownerId=8))
+        self.step["search_results"] = [tile]
+        asset_collections.set_bookmark(UUID, False)
+        self.assertEqual(self.step["search_results"], [tile])
+        self.ui_props.search_bookmarks = True
+        asset_collections.set_bookmark(UUID, False)
+        self.assertEqual(self.step["search_results"], [])
+
+    def test_button_shows_on_hover_and_stays_when_bookmarked(self):
+        tile = asset_collections.make_tile(collection(ownerId=8))
+        own = asset_collections.make_tile(collection(uuid=self.OTHER, ownerId=7))
+        self.step["search_results"] = [tile, own]
+        op = asset_bar_op.BlenderKitAssetBarOperator
+
+        def visible(index, hovered):
+            button = SimpleNamespace(asset_index=index, set_image=Mock())
+            op.update_bookmark_icon(
+                SimpleNamespace(active_index=index if hovered else -1), button
+            )
+            return button.visible
+
+        self.assertFalse(visible(0, hovered=False))
+        self.assertTrue(visible(0, hovered=True))
+        self.assertFalse(visible(1, hovered=True))
+        with patch.object(search, "get_search_results", return_value=[tile]):
+            op.bookmark_asset(SimpleNamespace(), SimpleNamespace(asset_index=0))
+        self.assertTrue(visible(0, hovered=False))
+
+    def test_leaving_a_tile_keeps_the_index_of_a_scrolled_bar(self):
+        tile = SimpleNamespace(
+            button_index=1,
+            bookmark_button=SimpleNamespace(),
+            author_button=SimpleNamespace(),
+        )
+        owner = SimpleNamespace(
+            _resize_dragging=False,
+            active_index=-1,
+            scroll_offset=10,
+            update_bookmark_icon=Mock(),
+        )
+        asset_bar_op.BlenderKitAssetBarOperator.exit_button(owner, tile)
+        self.assertEqual(tile.bookmark_button.asset_index, 11)
+        self.assertEqual(tile.author_button.asset_index, 11)
 
 
 class TestCollectionClick(unittest.TestCase):

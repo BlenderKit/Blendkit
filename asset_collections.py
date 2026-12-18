@@ -55,6 +55,7 @@ UI_ASSET_TYPE = "COLLECTION"
 # The asset bar's bookmark toggle limits any of them to bookmarked collections.
 SCOPES = ("all", "mine", "others")
 LIST_PAGE_SIZE = 50
+BOOKMARKED_PAGE_SIZE = 100  # the most the server allows
 # Orders of the collection listing (``collection_order``): the date field,
 # "-" for descending. "-modified" is the server's default.
 ORDERS = ("-modified", "modified", "-created", "created")
@@ -69,7 +70,8 @@ TASK_LIST = "collections/list"
 TASK_PREVIEW = "collections/preview"
 TASK_ITEMS = "collections/items"
 TASK_BOOKMARK = "collections/bookmark"
-REQUEST_TASKS = (TASK_LIST, TASK_PREVIEW, TASK_ITEMS, TASK_BOOKMARK)
+TASK_BOOKMARKED = "collections/bookmarked"
+REQUEST_TASKS = (TASK_LIST, TASK_PREVIEW, TASK_ITEMS, TASK_BOOKMARK, TASK_BOOKMARKED)
 # Search for the assets of an opened collection.
 TASK_SEARCH_ASSETS = "collections/search_assets"
 
@@ -81,6 +83,10 @@ listing: dict[str, Any] = {}
 loads: dict[str, dict] = {}
 # Search task id -> uuid of the collection whose assets it searches.
 search_task_collections: dict[str, str] = {}
+# Uuids of the collections the user bookmarked; listings do not tell.
+bookmarked_uuids: set[str] = set()
+# Uuids found so far by the running ``load_bookmarked``; None when none runs.
+bookmarked_loading: Optional[set[str]] = None
 
 ReadyCallback = Callable[[dict, list[dict]], None]
 
@@ -97,7 +103,7 @@ def collections_url(path: str = "") -> str:
     return f"{paths.BLENDKIT_API}/collections/{path}"
 
 
-def _same_server_url(next_url: str, path: str) -> str:
+def same_server_url(next_url: str, path: str) -> str:
     """Rebuild a paginated ``next`` URL on the configured server.
 
     The server may report another scheme behind a proxy, so only the query
@@ -123,7 +129,7 @@ def _request(url: str, task_type: str, method: str = "GET", error: str = "") -> 
     )
 
 
-def _collection_uuid(url: str) -> str:
+def collection_uuid(url: str) -> str:
     """Return the uuid of the collection a collections API URL belongs to.
 
     Args:
@@ -292,7 +298,7 @@ def search_collections(history_step: dict, get_next: bool = False) -> None:
         next_url = (history_step.get("search_results_orig") or {}).get("next")
         if not next_url:
             return
-        url = _same_server_url(next_url, "")
+        url = same_server_url(next_url, "")
     else:
         if (scope == "mine" or bookmarked) and not utils.user_logged_in():
             _fill_step(history_step, [], {"results": [], "count": 0})
@@ -322,6 +328,8 @@ def search_collections(history_step: dict, get_next: bool = False) -> None:
     )
     history_step["is_searching"] = True
     _request(url, TASK_LIST, error="Could not load collections")
+    if not get_next:
+        load_bookmarked()
 
 
 def _order() -> str:
@@ -445,11 +453,15 @@ def _handle_list(task: client_tasks.Task) -> None:
 
 
 def _open_asset_bar(reset_scroll: bool = True) -> None:
-    from .asset_bar import asset_bar_op
-
     ui_props = bpy.context.window_manager.blenderkitUI  # type: ignore[attr-defined]
     if not ui_props.assetbar_on:
         bpy.ops.view3d.run_assetbar_fix_context(keep_running=True, do_search=False)  # type: ignore[attr-defined]
+    update_asset_bars(reset_scroll)
+
+
+def update_asset_bars(reset_scroll: bool = False) -> None:
+    from .asset_bar import asset_bar_op
+
     for operator in asset_bar_op.live_asset_bar_operators():
         try:
             if reset_scroll:
@@ -629,7 +641,7 @@ def _handle_items(uuid: str, task: client_tasks.Task) -> None:
     next_url = result.get("next")
     if next_url:
         _request(
-            _same_server_url(next_url, f"{uuid}/items/"),
+            same_server_url(next_url, f"{uuid}/items/"),
             TASK_ITEMS,
             error="Could not load collection",
         )
@@ -713,6 +725,51 @@ def show_assets_in_asset_bar(tile: dict, assets: list[dict]) -> None:
 # -----------------------------------------------------------------------------
 
 
+def can_bookmark(tile: dict) -> bool:
+    """Return True for collections of other people; own ones have no bookmark."""
+    return is_collection(tile) and tile["author"]["id"] != my_user_id()
+
+
+def is_bookmarked(uuid: str) -> bool:
+    """Return True when the logged in user bookmarked the collection."""
+    return uuid in bookmarked_uuids and utils.user_logged_in()
+
+
+def load_bookmarked() -> None:
+    """Fetch which collections the user bookmarked, for the bookmark icons."""
+    global bookmarked_loading
+    if not utils.user_logged_in():
+        bookmarked_loading = None
+        bookmarked_uuids.clear()
+        return
+    bookmarked_loading = set()
+    _request(
+        collections_url(f"?scope=bookmarked&page_size={BOOKMARKED_PAGE_SIZE}"),
+        TASK_BOOKMARKED,
+        error="Could not load bookmarked collections",
+    )
+
+
+def _handle_bookmarked(task: client_tasks.Task) -> None:
+    global bookmarked_loading
+    if bookmarked_loading is None:
+        return  # a bookmark changed meanwhile, the result may be outdated
+    result = task.result if isinstance(task.result, dict) else {}
+    bookmarked_loading.update(str(c.get("uuid")) for c in result.get("results") or [])
+    next_url = result.get("next")
+    if next_url:
+        _request(
+            same_server_url(next_url, ""),
+            TASK_BOOKMARKED,
+            error="Could not load bookmarked collections",
+        )
+        return
+    bookmarked_uuids.clear()
+    bookmarked_uuids.update(bookmarked_loading)
+    bookmarked_loading = None
+    update_asset_bars()
+
+
 def set_bookmark(uuid: str, bookmarked: bool) -> None:
     """Bookmark a public collection, or remove the bookmark of a collection.
 
@@ -720,13 +777,22 @@ def set_bookmark(uuid: str, bookmarked: bool) -> None:
         uuid: Collection uuid.
         bookmarked: True to bookmark, False to remove the bookmark.
     """
+    global bookmarked_loading
+    bookmarked_loading = None
+    # Show the change right away, it is checked once the request finishes.
+    if bookmarked:
+        bookmarked_uuids.add(uuid)
+    else:
+        bookmarked_uuids.discard(uuid)
     _request(
         collections_url(f"{uuid}/bookmark/"),
         TASK_BOOKMARK,
         "PUT" if bookmarked else "DELETE",
         error="Could not change collection bookmark",
     )
-    if bookmarked:
+    ui_props = bpy.context.window_manager.blenderkitUI  # type: ignore[attr-defined]
+    if bookmarked or not ui_props.search_bookmarks:
+        update_asset_bars()
         return
     # Drop the tile from the shown bookmarked collections.
     history_step = search.get_active_history_step()
@@ -754,7 +820,7 @@ def handle_request_task(task: client_tasks.Task) -> None:
     if task.status not in ("finished", "error"):
         return
     data = task.data if isinstance(task.data, dict) else {}
-    uuid = _collection_uuid(data.get("url", ""))
+    uuid = collection_uuid(data.get("url", ""))
     if task.status == "error":
         bk_logger.warning("Collections request failed: %s", task.message)
         if task.task_type == TASK_LIST:
@@ -769,6 +835,7 @@ def handle_request_task(task: client_tasks.Task) -> None:
             _fail(uuid, task.message)
         elif task.task_type == TASK_BOOKMARK:
             reports.add_report(task.message, type="ERROR")
+            load_bookmarked()  # undo the icon
         elif task.task_type == TASK_PREVIEW:
             _cover_ready(uuid, f"{uuid}.none", "", False)
         return
@@ -786,6 +853,9 @@ def handle_request_task(task: client_tasks.Task) -> None:
             if method == "PUT"
             else "Collection bookmark removed"
         )
+        load_bookmarked()
+    elif task.task_type == TASK_BOOKMARKED:
+        _handle_bookmarked(task)
 
 
 # -----------------------------------------------------------------------------
@@ -869,14 +939,15 @@ def draw_popup_menu(layout: bpy.types.UILayout, tile: dict) -> None:
     layout.operator(
         "wm.url_open", text="View collection online", icon="URL"
     ).url = collection_page_url(uuid)
-    if not tile.get("canEdit"):
+    if can_bookmark(tile) and utils.user_logged_in():
+        bookmarked = is_bookmarked(uuid)
         op = layout.operator(
             BLENDERKIT_OT_collection_bookmark.bl_idname,
-            text="Remove bookmark",
+            text="Remove bookmark" if bookmarked else "Bookmark",
             icon="BOOKMARKS",
         )
         op.collection_id = uuid
-        op.bookmarked = False
+        op.bookmarked = not bookmarked
 
 
 def draw_popup_main_button(layout: bpy.types.UILayout, tile: dict) -> None:
