@@ -604,6 +604,7 @@ def get_res_file(
 
     Returns:
         A pair containing the selected file metadata and its resolution file type.
+        The metadata is None when the asset has no downloadable file.
     """
     orig = None
     zipf = None
@@ -636,6 +637,7 @@ def get_res_file(
             return orig, "blend"
         if zipf is not None:
             return zipf, "zip_file"
+        return None, resolution
     return closest, closest["fileType"]
 
 

@@ -2260,9 +2260,7 @@ def shorten_text(text: str, max_len: int = -1) -> str:
 
 def remove_url_protocol(text: str) -> str:
     """Remove http:// or https:// from the beginning of the text. Useful for cleaner presentation of URLs to users."""
-    text = text.lstrip("https://")
-    text = text.lstrip("http://")
-    return text
+    return re.sub(r"^https?://", "", text)
 
 
 def enforce_prerelease_update_check():
