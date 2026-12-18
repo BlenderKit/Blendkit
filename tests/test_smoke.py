@@ -103,6 +103,12 @@ class TestUtilsRemoveUrlProtocol(unittest.TestCase):
     def test_no_protocol(self):
         self.assertEqual(utils.remove_url_protocol("example.com"), "example.com")
 
+    def test_host_starting_with_protocol_letters(self):
+        for host in ("patreon.com/foo", "twitter.com", "shop.example.com", "http.cat"):
+            for protocol in ("https://", "http://", ""):
+                with self.subTest(host=host, protocol=protocol):
+                    self.assertEqual(utils.remove_url_protocol(protocol + host), host)
+
 
 class TestAssetFromNewerBlenderVersion(unittest.TestCase):
     def test_older_minor_asset(self):
