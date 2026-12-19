@@ -34,6 +34,7 @@ from bpy.props import BoolProperty, StringProperty
 
 from .. import (
     addon_variants,
+    asset_collections,
     colors,
     comments_utils,
     global_vars,
@@ -72,6 +73,11 @@ _ADDON_PACKAGE = __package__.rsplit(".", 1)[0]
 MAX_MANUFACTURER_LABEL_LEN = 17
 # Maximum label length for generic active filter chips (term + value)
 MAX_FILTER_LABEL_LEN = 24
+
+# Curled top-left corner of collection tiles: share of the tile it covers,
+# and where the item count sits in it (fractions of the corner image).
+COLLECTION_CORNER_SIZE = 0.46
+COLLECTION_CORNER_TEXT_CENTER = (0.2, 0.21)
 
 THUMBNAIL_TYPES = [
     "THUMBNAIL",
@@ -335,6 +341,7 @@ def modal_inside(self, context, event):
     if event.type == "TIMER":
         self.mini_bar_dim_tick(time.time())
 
+    self.open_pending_collection_mini_bar()
     if self.handle_mini_asset_bar_event(event):
         return {"RUNNING_MODAL"}
 
@@ -471,6 +478,7 @@ def modal_inside(self, context, event):
         return {"PASS_THROUGH"}
 
     self.mouse_x, self.mouse_y = self._event_coords_in_active_region(event)
+    self.shift_pressed = event.shift
     if self.handle_widget_events(event):
         return {"RUNNING_MODAL"}
 
@@ -602,6 +610,36 @@ def live_asset_bar_operators() -> list:
     return live
 
 
+def is_asset_tile(asset_data: Optional[dict]) -> bool:
+    """Return True for tiles of real assets, False for authors and collections."""
+    if not asset_data:
+        return False
+    return asset_data.get("assetType") not in ("author", asset_collections.ASSET_TYPE)
+
+
+def get_collection_tooltip_data(asset_data: dict) -> None:
+    """Build tooltip_data for a collection tile, laid out like an author's."""
+    about = []
+    if asset_data.get("ownerName"):
+        about.append(f"by {asset_data['ownerName']}")
+    if asset_data.get("description"):
+        about.append(asset_data["description"])
+    asset_data["tooltip_data"] = {
+        "aname": asset_data.get("displayName", ""),
+        "author_text": "",
+        "quality": "-",
+        "about_me": "\n".join(about),
+        "asset_count": asset_data.get("itemCount", 0),
+        "is_author": True,
+        "user_price_text": "",
+        "base_price_text": "",
+        "user_price_color": colors.WHITE,
+        "base_price_color": colors.WHITE,
+        "user_price_bg_color": colors.GRAY,
+        "base_price_bg_color": colors.GRAY,
+    }
+
+
 def get_author_tooltip_data(asset_data):
     """Build tooltip_data for an author-type search result."""
     author_id = int(asset_data.get("id", asset_data.get("author", {}).get("id", 0)))
@@ -642,6 +680,8 @@ def get_tooltip_data(asset_data):
 
     if asset_data.get("assetType") == "author":
         return get_author_tooltip_data(asset_data)
+    if asset_collections.is_collection(asset_data):
+        return get_collection_tooltip_data(asset_data)
 
     author_text = ""
     if global_vars.BKIT_AUTHORS:
@@ -866,7 +906,7 @@ def set_thumb_check(
             element.set_image_colorspace("")
         return False
 
-    directory = paths.get_temp_dir("%s_search" % asset["assetType"])
+    directory = paths.get_thumbnail_dir(asset)
     tpath = os.path.join(directory, asset[thumb_type])
 
     if element.get_image_path() == tpath:
@@ -890,6 +930,23 @@ def set_thumb_check(
     return loaded
 
 
+def collection_click_mode(shift: bool = False) -> str:
+    """Return how a click opens a collection.
+
+    Args:
+        shift: Whether Shift is held, which opens it the other way than the
+            preference says.
+
+    Returns:
+        "MINI_BAR" or "SEARCH".
+    """
+    preferences = bpy.context.preferences.addons[_ADDON_PACKAGE].preferences
+    mode = getattr(preferences, "collection_click", "MINI_BAR")
+    if shift:
+        return "MINI_BAR" if mode == "SEARCH" else "SEARCH"
+    return mode
+
+
 class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
     """Blendkit Asset Bar Operator."""
 
@@ -898,6 +955,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
     bl_description = "Blendkit asset bar refresh"
     bl_options = {"REGISTER"}
     instances: list["BlenderKitAssetBarOperator"] = []
+    shift_pressed = False  # Shift state of the event the widgets are handling
     _requested_rows_override: Optional[int]
 
     do_search: BoolProperty(  # type: ignore[valid-type]
@@ -1799,8 +1857,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         sr = search.get_search_results()
         if active_asset is None and sr and 0 <= active_idx < len(sr):
             active_asset = sr[active_idx]
-        self._is_author_tooltip = (
-            active_asset is not None and active_asset.get("assetType") == "author"
+        self._is_author_tooltip = active_asset is not None and not is_asset_tile(
+            active_asset
         )
 
         if ui_props.asset_type == "HDR":
@@ -2055,7 +2113,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if not hasattr(self, "comments"):
             return
 
-        if asset_data.get("assetType") == "author":
+        if not is_asset_tile(asset_data):
             self.comments.text = ""
             return
 
@@ -2202,6 +2260,24 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         new_button.author_button = author_button
         self.author_buttons.append(author_button)
 
+        # Price, or a check mark once owned, of a paid collection (bottom center)
+        price_badge = BL_UI_Button(
+            asset_x + self.button_margin + self.validation_icon_margin,
+            asset_y + self.button_size - self.icon_size,
+            self.icon_size,
+            int(self.icon_size * 0.8),
+        )
+        price_badge.text = ""
+        price_badge.text_color = colors.WHITE
+        price_badge.use_rounded_background = True
+        price_badge.background_corner_radius = "50%"
+        price_badge.background_padding = [0.0, 0.0]
+        price_badge.visible = False
+        price_badge.button_index = button_idx
+        price_badge.set_mouse_down(self.drag_drop_asset)
+        new_button.price_badge = price_badge
+        self.price_badges.append(price_badge)
+
         progress_bar = BL_UI_Widget(
             asset_x, asset_y + self.button_size - 6, self.button_size, 6
         )
@@ -2231,6 +2307,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         version_warning_icon._is_grid_widget = True
         bookmark_button._is_grid_widget = True
         author_button._is_grid_widget = True
+        price_badge._is_grid_widget = True
         progress_bar._is_grid_widget = True
 
         return new_button
@@ -2248,6 +2325,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         self.version_warning_icons = []
         self.bookmark_buttons = []
         self.author_buttons = []
+        self.price_badges = []
         self.progress_bars = []
         self.red_alerts = []
         self.widgets_panel = []
@@ -3342,9 +3420,21 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             asset_y + self.button_margin + self.validation_icon_margin,
         )
         button.progress_bar.set_location(asset_x, asset_y + self.button_size - 6)
-        button.author_button.set_location(
-            asset_x + self.button_margin + self.validation_icon_margin,
-            asset_y + self.button_margin + self.validation_icon_margin,
+        if getattr(button.author_button, "_collection_corner", False) is True:
+            button.author_button.set_location(asset_x, asset_y)
+        else:
+            button.author_button.set_location(
+                asset_x + self.button_margin + self.validation_icon_margin,
+                asset_y + self.button_margin + self.validation_icon_margin,
+            )
+        # Centered at the bottom; the bookmark sits in the bottom-left corner.
+        button.price_badge.set_location(
+            asset_x + int((self.button_size - button.price_badge.width) / 2),
+            asset_y
+            + self.button_size
+            - button.price_badge.height
+            - self.button_margin
+            - self.validation_icon_margin,
         )
 
         if 0 <= asset_idx < sr_len:
@@ -3357,6 +3447,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 button.version_warning_icon.visible = False
                 button.bookmark_button.visible = False
                 button.author_button.visible = False
+                button.price_badge.visible = False
                 button.progress_bar.visible = False
                 button.red_alert.visible = False
             button.visible = True
@@ -3366,6 +3457,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             button.version_warning_icon.visible = False
             button.bookmark_button.visible = False
             button.author_button.visible = False
+            button.price_badge.visible = False
             button.progress_bar.visible = False
         button.red_alert.set_location(
             asset_x - self.validation_icon_margin,
@@ -3413,10 +3505,10 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             progress = self.scroll_offset / float(self.wcount) + phase_slots
             track_length = bar_inner_height
         else:
-            # Horizontal: scrolling moves item-by-item.
+            # Horizontal: scrolling moves item-by-item, one slot per step.
             total_units = total
             visible_units = self.wcount
-            progress = self.scroll_offset + phase_slots * self.wcount
+            progress = self.scroll_offset + phase_slots
             track_length = bar_inner_width
 
         if total_units <= visible_units:
@@ -3549,6 +3641,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 button.version_warning_icon.visible = False
                 button.bookmark_button.visible = False
                 button.author_button.visible = False
+                button.price_badge.visible = False
                 button.progress_bar.visible = False
                 button.red_alert.visible = False
         region_redraw()
@@ -3656,6 +3749,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         widgets_panel.extend(self.validation_icons)
         widgets_panel.extend(self.version_warning_icons)
         widgets_panel.extend(self.author_buttons)
+        widgets_panel.extend(self.price_badges)
         widgets_panel.extend(self.progress_bars)
         # Scroll indicator goes last so it draws on top of every thumbnail
         # and overlay; otherwise it would be occluded by the asset buttons.
@@ -3946,7 +4040,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             set_thumb_check(self.tooltip_image, asset_data, thumb_type="thumbnail")
 
         get_tooltip_data(asset_data)
-        is_author = asset_data.get("assetType") == "author"
+        is_collection = asset_collections.is_collection(asset_data)
+        is_author = asset_data.get("assetType") == "author" or is_collection
 
         if is_author:
             # --- Author-specific tooltip content ---
@@ -4004,21 +4099,21 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             self.author_about_me.text = about_text
             self.author_about_me.visible = True
 
-            # Set tooltip image to gravatar
-            author_id = int(
-                asset_data.get("id", asset_data.get("author", {}).get("id", 0))
-            )
-            author = global_vars.BKIT_AUTHORS.get(author_id)
-            if author is not None and author.gravatarImg:
-                self.tooltip_image.set_image(author.gravatarImg)
-            else:
-                img_path = paths.get_addon_thumbnail_path("thumbnail_notready.jpg")
-                self.tooltip_image.set_image(img_path)
-            self.tooltip_image.set_image_colorspace("")
-
-            # Show help text
-            self.tooltip_image_help.text = "Click to search assets by this author"
-            self.tooltip_image_help.visible = True
+            # Collections show their cover, set above.
+            if not is_collection:
+                # Set tooltip image to gravatar
+                author_id = int(
+                    asset_data.get("id", asset_data.get("author", {}).get("id", 0))
+                )
+                author = global_vars.BKIT_AUTHORS.get(author_id)
+                if author is not None and author.gravatarImg:
+                    self.tooltip_image.set_image(author.gravatarImg)
+                else:
+                    img_path = paths.get_addon_thumbnail_path("thumbnail_notready.jpg")
+                    self.tooltip_image.set_image(img_path)
+                self.tooltip_image.set_image_colorspace("")
+                self.tooltip_image_help.text = "Click to search assets by this author"
+                self.tooltip_image_help.visible = True
 
             # Hide widgets that don't apply to authors
             self.gravatar_image.visible = False
@@ -4231,8 +4326,11 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
         self.tooltip_panel.set_location(tooltip_x, tooltip_y)
         self.tooltip_panel.layout_widgets()
-        # show bookmark button - always on mouse enter (but not for authors)
-        if getattr(widget, "bookmark_button", None) and not is_author:
+        # show bookmark button - always on mouse enter (but not for authors and
+        # the user's own collections)
+        if getattr(widget, "bookmark_button", None) and (
+            is_asset_tile(asset_data) or asset_collections.can_bookmark(asset_data)
+        ):
             widget.bookmark_button.visible = True
 
     def exit_button(self, widget):
@@ -4251,8 +4349,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             bpy.context.window.cursor_set("DEFAULT")
         # hide bookmark button - only when Not bookmarked
         # make sure to transfer some data, to prevent missing attribute
-        widget.bookmark_button.asset_index = widget.button_index
-        widget.author_button.asset_index = widget.button_index
+        asset_index = widget.button_index + self.scroll_offset
+        widget.bookmark_button.asset_index = asset_index
+        widget.author_button.asset_index = asset_index
         self.update_bookmark_icon(widget.bookmark_button)
 
     def bookmark_asset(self, widget):
@@ -4268,7 +4367,13 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
         sr = search.get_search_results()
         asset_data = sr[widget.asset_index]  # + self.scroll_offset]
-        if asset_data.get("assetType") == "author":
+        if asset_collections.can_bookmark(asset_data):
+            uuid = asset_data["id"]
+            asset_collections.set_bookmark(
+                uuid, not asset_collections.is_bookmarked(uuid)
+            )
+            return
+        if not is_asset_tile(asset_data):
             return
 
         bpy.ops.wm.blenderkit_bookmark_asset(asset_id=asset_data["id"])
@@ -4390,6 +4495,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         on_select: Callable,
         on_context: Optional[Callable] = None,
         anchor: Optional[tuple] = None,
+        on_drag: Optional[Callable] = None,
+        show_names: bool = False,
     ) -> None:
         """Open a mini asset bar overlay above the main asset bar.
 
@@ -4400,6 +4507,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             on_context: Optional callback for a right-clicked tile.
             anchor: Optional top-left of a main-bar tile; opens a vertical
                 list starting over that tile instead of a grid at the cursor.
+            on_drag: Optional callback called on press of a tile, before
+                release, to start dragging the asset; replaces on_select.
+            show_names: Show asset names under the tiles instead of prices.
         """
         self.close_mini_asset_bar()
         if not assets:
@@ -4423,6 +4533,9 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             on_hover_exit=self.exit_mini_asset,
             corner_radius=ROUNDING_RADIUS,
             anchor=anchor,
+            on_drag=on_drag,
+            x_bounds=self.mini_bar_x_bounds(context),
+            show_names=show_names,
         )
         # Reuse a dim that is still fading out so moving between parents
         # continues from its current darkness instead of flickering.
@@ -4445,6 +4558,24 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         self.widgets.extend([dim, *mini.widgets])
         self.raise_tooltip()
         region_redraw()
+
+    def mini_bar_x_bounds(self, context: bpy.types.Context) -> tuple:
+        """Return the horizontal span of the main asset bar.
+
+        The main bar already keeps clear of the toolbar, sidebar and the
+        header buttons, so the mini bar stays inside the same span.
+
+        Args:
+            context: Context of the asset bar's area.
+
+        Returns:
+            ``(min_x, max_x)`` in region pixels.
+        """
+        min_x = max(0, int(self.bar_x))
+        max_x = min(context.region.width, int(self.bar_x + self.bar_width))
+        if max_x - min_x < self.button_size:
+            return 0, context.region.width
+        return min_x, max_x
 
     def handle_mini_asset_bar_event(self, event):
         mini = getattr(self, "mini_asset_bar", None)
@@ -4470,9 +4601,18 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             "WHEELDOWNMOUSE",
         }:
             self.mouse_x, self.mouse_y = self._event_coords_in_active_region(event)
-            if not mini.contains(self.mouse_x, mini.context.area.height - self.mouse_y):
+            inside = mini.contains(
+                self.mouse_x, mini.context.area.height - self.mouse_y
+            )
+            if inside:
+                mini.entered = True
+            elif mini.entered or event.value == "PRESS":
                 self.close_mini_asset_bar()
                 return True
+            else:
+                # Opened away from the cursor (e.g. after loading): stay open
+                # until the cursor gets in, or the user clicks elsewhere.
+                return False
             if mini.handle_event(event) == "REBUILD":
                 previous = {id(widget) for widget in mini.widgets}
                 self.widgets = [
@@ -4487,7 +4627,10 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         return True
 
     def select_mini_variant(self, parent, asset_index, variant, show_details=False):
-        self.close_mini_asset_bar()
+        if show_details:
+            self.keep_mini_bar_behind_popup()
+        else:
+            self.close_mini_asset_bar()
         parent["selectedVariantId"] = variant["id"]
         ui_props = bpy.context.window_manager.blenderkitUI
         ui_props.active_index = asset_index
@@ -4555,6 +4698,217 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             anchor=self.asset_button_anchor(widget.asset_index),
         )
 
+    def open_collection(self, asset_index: int, mode: str = "") -> None:
+        """Open the collection shown by a tile.
+
+        Args:
+            asset_index: Index of the collection tile in the search results.
+            mode: "MINI_BAR" or "SEARCH"; the preference decides when empty.
+        """
+        assets = search.get_search_results()
+        if not assets or not 0 <= asset_index < len(assets):
+            return
+        tile = assets[asset_index]
+        if not asset_collections.is_collection(tile):
+            return
+        mode = mode or collection_click_mode()
+        if mode == "SEARCH":
+            asset_collections.load_assets(
+                tile, asset_collections.show_assets_in_asset_bar
+            )
+            return
+        asset_collections.load_assets(
+            tile, partial(self.show_collection_mini_bar, asset_index)
+        )
+
+    def show_collection_mini_bar(
+        self, asset_index: int, tile: dict, assets: list
+    ) -> None:
+        """Show the assets of a collection in a mini asset bar.
+
+        Args:
+            asset_index: Index of the collection tile when it was clicked.
+            tile: Collection tile.
+            assets: Assets of the collection, in the owner's order.
+        """
+        # Assets usually arrive in a timer, where there is no area to draw
+        # in; the next modal event opens the bar.
+        self._pending_collection_mini_bar = (asset_index, tile, assets)
+        region_redraw()
+
+    def open_pending_collection_mini_bar(self) -> None:
+        """Open the collection mini asset bar queued by show_collection_mini_bar."""
+        pending = getattr(self, "_pending_collection_mini_bar", None)
+        if pending is None or getattr(self, "_finished", False):
+            return
+        self._pending_collection_mini_bar = None
+        asset_index, tile, assets = pending
+        shown = search.get_search_results() or []
+        # The user may have moved on to other results while the assets loaded.
+        if not 0 <= asset_index < len(shown) or shown[asset_index] is not tile:
+            return
+        self.open_mini_asset_bar(
+            assets,
+            tile.get("displayName", ""),
+            on_select=lambda asset_data: None,
+            on_context=self.show_collection_asset_details,
+            on_drag=self.drag_collection_asset,
+            # The collection is sold as a whole, not per asset.
+            show_names=True,
+        )
+
+    def show_collection_asset_details(self, asset_data: dict) -> None:
+        """Show the detail popup of an asset in a collection mini asset bar.
+
+        Args:
+            asset_data: The asset, remembered by ``search.remember_assets``.
+        """
+        self.keep_mini_bar_behind_popup()
+        bpy.ops.wm.blenderkit_asset_popup(
+            "INVOKE_DEFAULT", asset_base_id=asset_data["assetBaseId"]
+        )
+
+    def keep_mini_bar_behind_popup(self) -> None:
+        """Keep the mini asset bar open under a popup opened from it.
+
+        The popup closes once the cursor leaves it, usually outside the mini
+        bar; the bar then stays open until the cursor gets back in, or the
+        user clicks elsewhere.
+        """
+        mini = getattr(self, "mini_asset_bar", None)
+        if mini is not None:
+            mini.entered = False
+        self.hide_tooltip()
+
+    def drag_collection_asset(self, asset_data: dict) -> None:
+        """Start dragging an asset from a collection mini asset bar.
+
+        Args:
+            asset_data: The asset, remembered by ``search.remember_assets``.
+        """
+        ui_props = bpy.context.window_manager.blenderkitUI
+        if ui_props.dragging:
+            return
+        self.close_mini_asset_bar(immediate=True)
+        bpy.ops.view3d.asset_drag_drop(
+            "INVOKE_DEFAULT", asset_base_id=asset_data["assetBaseId"]
+        )
+
+    def open_collection_from_badge(self, widget: Any) -> None:
+        """Open the collection whose item-count badge was clicked.
+
+        Args:
+            widget: The badge, carrying ``asset_index`` of its tile.
+        """
+        self.open_collection(
+            widget.asset_index, mode=collection_click_mode(self.shift_pressed)
+        )
+
+    def style_collection_button(
+        self, asset_button: Any, asset_data: dict, thumb_loaded: bool
+    ) -> None:
+        """Give a collection tile its curled corner with the count, and price.
+
+        Args:
+            asset_button: Asset-bar button showing the tile.
+            asset_data: Collection tile data.
+            thumb_loaded: Whether the cover is shown already.
+        """
+        asset_button.background_border = False
+        asset_button.background_border_color = None
+        asset_button.background_corner_radius = 0.0
+        asset_button.image_corner_radius = None
+        asset_button.background_padding = [0.0, 0.0]
+        asset_button.use_rounded_background = False
+        asset_button.image_padding = 0.0
+
+        # The top-left page corner curls up; the item count is on the flap.
+        count = asset_data.get("itemCount", 0)
+        corner = asset_button.author_button
+        size = int(self.button_size * COLLECTION_CORNER_SIZE)
+        corner.visible = thumb_loaded
+        corner._variant_badge = True
+        corner._collection_corner = True
+        corner.width = corner.height = size
+        corner.set_image_size((size, size))
+        corner.set_image_position((0, 0))
+        corner.set_image(paths.get_addon_thumbnail_path("collection_corner.png"))
+        corner.use_rounded_background = False
+        corner.bg_color = (0.0, 0.0, 0.0, 0.0)
+        corner.hover_bg_color = (0.0, 0.0, 0.0, 0.0)
+        corner.text = str(count)
+        corner.text_size = max(9, int(self.icon_size * 0.55))
+        corner.text_color = colors.WHITE
+        corner.text_center = COLLECTION_CORNER_TEXT_CENTER
+        corner.set_location(asset_button.x, asset_button.y)
+        corner.x_screen, corner.y_screen = asset_button.x_screen, asset_button.y_screen
+        corner.set_mouse_down(self.open_collection_from_badge)
+        # No tooltip: the corner shows the asset count itself.
+        corner.tooltip_text = ""
+        corner.set_mouse_enter(None)
+        corner.set_mouse_exit(None)
+
+        price = asset_collections.price_label(asset_data)
+        pill = asset_button.price_badge
+        pill.visible = thumb_loaded and price is not None
+        if price is None:
+            return
+        text, bg_color = price
+        pill.text = text
+        pill.text_size = max(10, int(self.icon_size * 0.6))
+        pill.bg_color = bg_color
+        pill.text_center = (0.5, 0.5)
+        pill.hover_bg_color = bg_color
+        pill.select_bg_color = bg_color
+        pill.width = int(
+            ui_bgl.get_text_size(1, text, pill.text_size)[0] + pill.height * 0.6
+        )
+        pill.width = max(pill.width, pill.height)
+        offset = int((asset_button.width - pill.width) / 2)
+        pill.x = asset_button.x + offset
+        pill.x_screen = asset_button.x_screen + offset
+
+    def reset_collection_corner(self, badge: Any) -> None:
+        """Turn a collection corner back into the small top-left tile icon.
+
+        Args:
+            badge: The tile's top-left button.
+        """
+        if getattr(badge, "_collection_corner", False) is not True:
+            return
+        badge._collection_corner = False
+        badge.width = badge.height = self.icon_size
+        badge.set_image_size((self.icon_size, self.icon_size))
+        badge.text_center = None
+        badge.text_color = colors.WHITE
+        badge.hover_bg_color = self.button_bg_color
+
+    def style_count_badge(
+        self, badge: Any, count: int, on_click: Callable, tooltip: str
+    ) -> None:
+        """Turn the top-left tile icon into a rounded count badge.
+
+        Args:
+            badge: The tile's top-left button.
+            count: Number shown in the badge.
+            on_click: Called with the badge when clicked.
+            tooltip: Text of the badge tooltip.
+        """
+        self.reset_collection_corner(badge)
+        badge._variant_badge = True
+        badge.set_image(None)
+        badge.text = str(count)
+        badge.text_size = max(10, int(self.icon_size * 0.65))
+        badge.bg_color = (0.08, 0.08, 0.08, 0.9)
+        badge.use_rounded_background = True
+        badge.background_border = False
+        badge.background_padding = [0.0, 0.0]
+        badge.background_corner_radius = max(2, int(self.icon_size * 0.25))
+        badge.set_mouse_down(on_click)
+        badge.tooltip_text = tooltip
+        badge.set_mouse_enter(self.show_badge_tooltip)
+        badge.set_mouse_exit(self.hide_badge_tooltip)
+
     def drag_drop_asset(self, widget):
         """Start drag and drop operation for the asset linked to this button."""
         now = time.time()
@@ -4576,6 +4930,11 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 return
             if asset_data.get("assetType") == "author":
                 self.search_by_author(search_index)
+                return
+            if asset_collections.is_collection(asset_data):
+                self.open_collection(
+                    search_index, mode=collection_click_mode(self.shift_pressed)
+                )
                 return
             if asset_data.get("structure") == "variant_parent":
                 self.show_variant_picker(SimpleNamespace(asset_index=search_index))
@@ -4646,7 +5005,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if self.active_index > -1:
             _sr = search.get_search_results()
             if _sr and self.active_index < len(_sr):
-                _is_author_active = _sr[self.active_index].get("assetType") == "author"
+                _is_author_active = not is_asset_tile(_sr[self.active_index])
 
         # Shortcut: Search by author
         if event.type == "A":
@@ -4689,6 +5048,11 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             self.search_in_category(self.active_index)
             return True
 
+        if event.type == "B" and self.active_index > -1:
+            sr = search.get_search_results()
+            if asset_collections.can_bookmark(sr[self.active_index]):
+                self.bookmark_asset(SimpleNamespace(asset_index=self.active_index))
+                return True
         if event.type == "B" and self.active_index > -1 and not _is_author_active:
             sr = search.get_search_results()
             asset_data = sr[self.active_index]
@@ -4912,14 +5276,19 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         if asset_index >= len(sr):
             return
         asset_data = sr[asset_index]
-        if asset_data.get("assetType") == "author":
+        is_collection = asset_collections.can_bookmark(asset_data)
+        if not is_asset_tile(asset_data) and not is_collection:
             bookmark_button.visible = False
             return
         if asset_data.get("placeholder") or "id" not in asset_data:
             bookmark_button.visible = False
             return
-        rating = ratings_utils.get_rating_local(asset_data["id"])
-        if rating is not None and rating.bookmarks == 1:
+        if is_collection:
+            bookmarked = asset_collections.is_bookmarked(asset_data["id"])
+        else:
+            rating = ratings_utils.get_rating_local(asset_data["id"])
+            bookmarked = rating is not None and rating.bookmarks == 1
+        if bookmarked:
             icon = "bookmark_full.png"
             visible = True
         else:
@@ -4961,7 +5330,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
     def update_validation_icon(self, asset_button, asset_data: dict):
         """Update the validation icon for each button in asset bar."""
-        if asset_data.get("assetType") == "author":
+        if not is_asset_tile(asset_data):
             asset_button.validation_icon.visible = False
             return
         if utils.profile_is_validator():
@@ -5077,6 +5446,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                     asset_button.author_button.set_mouse_enter(None)
                     asset_button.author_button.set_mouse_exit(None)
                     asset_button.author_button._variant_badge = False
+                    asset_button.author_button.use_rounded_background = False
+                    self.reset_collection_corner(asset_button.author_button)
 
                 # Placeholder entries only need thumbnail rendering.
                 if asset_data.get("placeholder"):
@@ -5095,6 +5466,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                     asset_button.red_alert.visible = False
                     continue
 
+                asset_button.folded_corner = None
+                asset_button.price_badge.visible = False
                 # Distinguish author cards with a blue border and author icon.
                 if asset_data.get("assetType") == "author":
                     asset_button.background_border_thickness = 3.0
@@ -5108,6 +5481,8 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                     asset_button.image_padding = (
                         asset_button.background_border_thickness
                     )
+                elif asset_collections.is_collection(asset_data):
+                    self.style_collection_button(asset_button, asset_data, thumb_loaded)
                 else:
                     asset_button.background_border = False
                     asset_button.background_border_color = None
@@ -5115,25 +5490,12 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                         bool(variant_count) and thumb_loaded
                     )
                     if variant_count:
-                        asset_button.author_button._variant_badge = True
-                        asset_button.author_button.set_image(None)
-                        asset_button.author_button.text = str(variant_count)
-                        asset_button.author_button.text_size = max(
-                            10, int(self.icon_size * 0.65)
-                        )
-                        asset_button.author_button.bg_color = (0.08, 0.08, 0.08, 0.9)
-                        asset_button.author_button.set_mouse_down(
-                            self.show_variant_picker
-                        )
-                        asset_button.author_button.tooltip_text = (
+                        self.style_count_badge(
+                            asset_button.author_button,
+                            variant_count,
+                            self.show_variant_picker,
                             f"{variant_count} variant{'s' if variant_count != 1 else ''}"
-                            " - click to choose"
-                        )
-                        asset_button.author_button.set_mouse_enter(
-                            self.show_badge_tooltip
-                        )
-                        asset_button.author_button.set_mouse_exit(
-                            self.hide_badge_tooltip
+                            " - click to choose",
                         )
                     asset_button.use_rounded_background = False
                     asset_button.background_corner_radius = 0.0
@@ -5198,6 +5560,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 asset_button.version_warning_icon.visible = False
                 asset_button.bookmark_button.visible = False
                 asset_button.author_button.visible = False
+                asset_button.price_badge.visible = False
                 asset_button.progress_bar.visible = False
                 asset_button.red_alert.visible = False
 

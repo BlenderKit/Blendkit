@@ -16,6 +16,7 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
+import copy
 import uuid
 from typing import Optional
 
@@ -50,7 +51,8 @@ class Task:
         if result is None:
             self.result = {}
         else:
-            self.result = result.copy()
+            # Empty responses have a text result.
+            self.result = copy.copy(result)
 
     def __str__(self):
         return f"ID={self.task_id}, APP_ID={self.app_id}"

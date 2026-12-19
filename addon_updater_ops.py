@@ -45,10 +45,14 @@ bk_logger = logging.getLogger(__name__)
 # and will replace with a fake class instead if it fails (so UI draws work).
 try:
     from .addon_updater import Updater as updater
+    from .addon_updater import ssl_verification_disabled
 except Exception as e:
     bk_logger.error("ERROR INITIALIZING UPDATER")
     bk_logger.error(str(e))
     bk_logger.error("%s", traceback.format_exc())
+
+    def ssl_verification_disabled() -> bool:
+        return False
 
     class SingletonUpdaterNone(object):
         """Fake, bare minimum fields and functions for the updater object."""
@@ -117,6 +121,16 @@ def make_annotations(cls):
             annotations[k] = v
             delattr(cls, k)
     return cls
+
+
+def draw_ssl_disabled_warning(layout) -> None:
+    """Warn that the update download is not verified when SSL is disabled."""
+    if not ssl_verification_disabled():
+        return
+    col = layout.column(align=True)
+    col.alert = True
+    col.label(text="SSL Verification is disabled in preferences.", icon="ERROR")
+    col.label(text="The update download may not be secure.", icon="BLANK1")
 
 
 def layout_split(layout, factor=0.0, align=False):
@@ -207,6 +221,7 @@ class AddonUpdaterInstallPopup(bpy.types.Operator):
             row = col.row()
             row.prop(self, "ignore_enum", expand=True)
             col.split()
+            draw_ssl_disabled_warning(layout)
         elif not updater.update_ready:
             col = layout.column()
             col.scale_y = 0.7
@@ -947,6 +962,7 @@ def update_notice_box_ui(self, context):
     col.alert = True
     col.label(text="Update ready!", icon="ERROR")
     col.alert = False
+    draw_ssl_disabled_warning(col)
     col.separator()
     row = col.row(align=True)
     split = row.split(align=True)
@@ -1092,6 +1108,7 @@ def update_settings_ui(self, context, element=None):
         split = sub_col.split(align=True)
         split.scale_y = 2
         split.operator(AddonUpdaterCheckNow.bl_idname, text="", icon="FILE_REFRESH")
+        draw_ssl_disabled_warning(col)
 
     elif updater.update_ready and updater.manual_only:
         col.scale_y = 2
@@ -1233,6 +1250,7 @@ def update_settings_ui_condensed(self, context, element=None):
         split = sub_col.split(align=True)
         split.scale_y = 2
         split.operator(AddonUpdaterCheckNow.bl_idname, text="", icon="FILE_REFRESH")
+        draw_ssl_disabled_warning(col)
 
     elif updater.update_ready and updater.manual_only:
         col.scale_y = 2

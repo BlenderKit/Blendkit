@@ -14,7 +14,7 @@ from ..asset_bar.mini_asset_bar import (
 
 class TestMiniPriceBubbles(unittest.TestCase):
     def test_discount_bubble_uses_strikethrough_and_wraps_without_smaller_text(self):
-        owner = SimpleNamespace(tile_size=180, text_size=24)
+        owner = SimpleNamespace(tile_size=180, text_size=24, show_names=False)
         asset = {"isForSale": True, "userPrice": "34.85", "basePrice": "41.00"}
         with (
             patch(
@@ -90,6 +90,7 @@ class TestMiniAssetBarLayout(unittest.TestCase):
             button_size=180,
             thumb_size=172,
             free_button_text_size=24,
+            mini_bar_x_bounds=lambda context: (0, 1200),
             mouse_x=400,
             mouse_y=500,
             widgets=[],
@@ -239,6 +240,15 @@ class TestMiniAssetBarLayout(unittest.TestCase):
             self.assertGreaterEqual(top, 8)
             self.assertLessEqual(left + width, 1192)
             self.assertLessEqual(top + height, 792)
+
+    def test_stays_inside_horizontal_bounds(self):
+        for mouse_x in (10, 1190):
+            left, top, width, height, columns, rows = mini_bar_layout(
+                20, 100, 1200, 800, mouse_x, 300, x_bounds=(200, 900)
+            )
+            self.assertGreaterEqual(left, 208)
+            self.assertLessEqual(left + width, 892)
+            self.assertEqual(columns, 6)
 
     def test_vertical_layout_covers_anchor_tile_in_one_column(self):
         left, top, width, height, columns, rows = mini_bar_vertical_layout(
@@ -589,6 +599,7 @@ class TestMiniAssetBarEvents(unittest.TestCase):
             button_size=180,
             thumb_size=172,
             free_button_text_size=24,
+            mini_bar_x_bounds=lambda context: (0, 1200),
             mouse_x=400,
             mouse_y=500,
             widgets=[],
@@ -731,6 +742,7 @@ class TestMiniAssetBarEvents(unittest.TestCase):
             button_size=180,
             thumb_size=172,
             free_button_text_size=24,
+            mini_bar_x_bounds=lambda context: (0, 1200),
             mouse_x=400,
             mouse_y=500,
             widgets=["main", fading],

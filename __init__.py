@@ -105,6 +105,8 @@ if "bpy" in locals():
     resolutions = reload(resolutions)
     search_price = reload(search_price)
     search = reload(search)
+    asset_collections = reload(asset_collections)
+    collection_membership = reload(collection_membership)
     tasks_queue = reload(tasks_queue)
     thumbnail_queue = reload(thumbnail_queue)
     ui = reload(ui)
@@ -153,6 +155,8 @@ else:
     from .asset_bar import layout
     from .asset_bar import asset_bar_op
     from .asset_bar import asset_drag_op
+    from . import asset_collections
+    from . import collection_membership
     from . import asset_inspector
     from . import autothumb
     from . import bg_blender
@@ -330,6 +334,8 @@ def asset_type_callback(self, context):
         self.down_up,
         getattr(prefs, "experimental_features", False),
         getattr(prefs, "author_tab", False),
+        # Icon ids change when the icons are loaded again.
+        icons.icons_load_count,
     )
     if key == _asset_type_enum_cache_key and _asset_type_enum_items:
         return _asset_type_enum_items
@@ -350,6 +356,13 @@ def asset_type_callback(self, context):
                 "Find 3D printable models",
                 pcoll["asset_type_printable"].icon_id,
                 6,
+            ),
+            (
+                "COLLECTION",
+                "Collections",
+                "Find asset collections",
+                pcoll["asset_type_collection"].icon_id,
+                9,
             ),
         ]
 
@@ -812,6 +825,14 @@ class BlenderKitUIProps(PropertyGroup):
     )
     reply_id: IntProperty(
         name="Reply Id", description="Active comment id to reply to", default=0
+    )
+
+    new_collection_title: StringProperty(
+        name="New Collection",
+        description="Name of the new collection",
+        default="",
+        maxlen=200,
+        options={"SKIP_SAVE"},
     )
 
     # Add search_keywords property
@@ -1377,6 +1398,47 @@ class BlenderKitAddonSearchProps(PropertyGroup, BlenderKitCommonSearchProps):
 
 class BlenderKitAuthorSearchProps(PropertyGroup, BlenderKitCommonSearchProps):
     pass
+
+
+class BlenderKitCollectionSearchProps(PropertyGroup, BlenderKitCommonSearchProps):
+    collection_scope: EnumProperty(  # type: ignore[valid-type]
+        name="Collections",
+        items=(
+            ("ALL", "All", "All collections you can see"),
+            ("MINE", "Mine", "Collections you created"),
+            ("OTHERS", "Others", "Collections created by other people"),
+        ),
+        default="ALL",
+        update=lambda self, context: (
+            search.search_update(self, context)
+            if context.window_manager.blenderkitUI.asset_type == "COLLECTION"
+            else None
+        ),
+    )
+    collection_order: EnumProperty(  # type: ignore[valid-type]
+        name="Order",
+        description="Order of the collections",
+        items=(
+            ("-created", "Newest", "Sort collections from newest to oldest."),
+            ("created", "Oldest", "Sort collections from oldest to newest."),
+            (
+                "-modified",
+                "▼ Updated",
+                "Sort collections from most recently updated to least.",
+            ),
+            (
+                "modified",
+                "▲ Updated",
+                "Sort collections from least recently updated to most.",
+            ),
+        ),
+        default="-modified",
+        update=lambda self, context: (
+            search.search_update(self, context)
+            if context.window_manager.blenderkitUI.asset_type == "COLLECTION"
+            else None
+        ),
+    )
 
 
 class BlenderKitHDRUploadProps(PropertyGroup, BlenderKitCommonUploadProps):
@@ -2649,6 +2711,25 @@ In this case you should also set path to your system CA bundle containing proxy'
         update=utils.save_prefs,
     )
 
+    collection_click: EnumProperty(
+        name="Open collections",
+        items=(
+            (
+                "MINI_BAR",
+                "In mini asset bar",
+                "Clicking a collection shows its assets in a mini asset bar, from which they can be dragged into the scene",
+            ),
+            (
+                "SEARCH",
+                "As asset bar results",
+                "Clicking a collection shows its assets as results in the asset bar",
+            ),
+        ),
+        description="What happens when you click a collection in the asset bar. Shift+click does the other",
+        default="MINI_BAR",
+        update=utils.save_prefs,
+    )
+
     experimental_features: BoolProperty(
         name="Enable experimental features",
         description="Enable experimental features of Blendkit, such as the Authors tab",
@@ -2886,6 +2967,7 @@ In this case you should also set path to your system CA bundle containing proxy'
         if assetbar_settings is not None:
             assetbar_settings.prop(self, "thumb_size")
             assetbar_settings.prop(self, "trackpad_scroll_sensitivity")
+            assetbar_settings.prop(self, "collection_click")
 
         performance_settings = draw_section("show_performance_settings", "Performance")
         if performance_settings is not None:
@@ -2999,6 +3081,7 @@ classes = (
     BlenderKitNodeGroupUploadProps,
     BlenderKitAddonSearchProps,
     BlenderKitAuthorSearchProps,
+    BlenderKitCollectionSearchProps,
 )
 
 
@@ -3085,6 +3168,9 @@ def register():
     bpy.types.WindowManager.blenderkit_author = PointerProperty(
         type=BlenderKitAuthorSearchProps
     )
+    bpy.types.WindowManager.blenderkit_collection = PointerProperty(
+        type=BlenderKitCollectionSearchProps
+    )
     if bpy.app.factory_startup is False:
         user_preferences = bpy.context.preferences.addons[__package__].preferences
         global_vars.PREFS = utils.get_preferences_as_dict()
@@ -3107,6 +3193,8 @@ def register():
     bkit_oauth.register()
     tasks_queue.register()
     asset_bar_op.register()
+    asset_collections.register()
+    collection_membership.register()
     asset_drag_op.register()
     disclaimer_op.register()
     warning_dialog.register()
@@ -3157,6 +3245,8 @@ def unregister():
     bkit_oauth.unregister()
     tasks_queue.unregister()
     asset_bar_op.unregister()
+    asset_collections.unregister()
+    collection_membership.unregister()
     asset_drag_op.unregister()
     disclaimer_op.unregister()
     warning_dialog.unregister()
@@ -3181,6 +3271,7 @@ def unregister():
     del bpy.types.WindowManager.blenderkit_nodegroup
     del bpy.types.WindowManager.blenderkit_addon
     del bpy.types.WindowManager.blenderkit_author
+    del bpy.types.WindowManager.blenderkit_collection
 
     del bpy.types.Scene.blenderkit
     del bpy.types.Object.blenderkit

@@ -417,7 +417,8 @@ def wh_enum_callback(self, context):
     internal pointer to the returned data.
     """
     global _wh_enum_items, _wh_enum_cache_key
-    key = (self.asset_type, self.rating_work_hours)
+    # Icon ids change when the icons are loaded again.
+    key = (self.asset_type, self.rating_work_hours, icons.icons_load_count)
     if key == _wh_enum_cache_key and _wh_enum_items:
         return _wh_enum_items
     _wh_enum_cache_key = key

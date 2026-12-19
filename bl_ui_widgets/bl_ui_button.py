@@ -36,6 +36,9 @@ class BL_UI_Button(BL_UI_Widget):
         self.__image_position = (4, 2)
         self.__image_padding = 0.0
         self.image_corner_radius = None
+        # Optional ``(x, y)`` fraction of the button to center the text on,
+        # e.g. on the flap of the collection corner image.
+        self.text_center = None
 
     @property
     def text_color(self):
@@ -201,15 +204,24 @@ class BL_UI_Button(BL_UI_Widget):
         if self.__image is not None:
             image_offset = self.__image_position[0] + self.__image_size[0]
 
-        textpos_y = area_height - self._textpos[1] - (self.height + size[1]) / 2.0
-        blf.position(
-            font_id,
-            self._textpos[0]
-            + image_offset
-            + (self.width - image_offset - size[0]) / 2.0,
-            textpos_y + 1,
-            0,
-        )
+        if self.text_center is not None:
+            center_x, center_y = self.text_center
+            blf.position(
+                font_id,
+                self.x_screen + self.width * center_x - size[0] / 2.0,
+                area_height - self.y_screen - self.height * center_y - size[1] / 2.0,
+                0,
+            )
+        else:
+            textpos_y = area_height - self._textpos[1] - (self.height + size[1]) / 2.0
+            blf.position(
+                font_id,
+                self._textpos[0]
+                + image_offset
+                + (self.width - image_offset - size[0]) / 2.0,
+                textpos_y + 1,
+                0,
+            )
 
         r, g, b, a = self._text_color
         blf.color(font_id, r, g, b, a)
