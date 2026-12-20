@@ -152,6 +152,12 @@ def load_preferences_from_JSON():
     user_preferences.rating_nudge_enabled = prefs.get(
         "rating_nudge_enabled", user_preferences.rating_nudge_enabled
     )
+    try:
+        user_preferences.collection_click = prefs.get(
+            "collection_click", user_preferences.collection_click
+        )
+    except Exception as e:
+        bk_logger.warning("Failed to load collection_click: %s", e)
 
     # NETWORK
     user_preferences.client_port = prefs.get(
@@ -163,7 +169,7 @@ def load_preferences_from_JSON():
             "ssl_context", user_preferences.ssl_context
         )
     except Exception as e:
-        print(f"Failed to load ssl_context: {e}")
+        bk_logger.warning("Failed to load ssl_context: %s", e)
     user_preferences.proxy_which = prefs.get(
         "proxy_which", user_preferences.proxy_which
     )

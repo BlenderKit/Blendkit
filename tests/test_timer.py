@@ -574,6 +574,22 @@ class TestHandleTaskDispatch(unittest.TestCase):
             timer.handle_task(task)
         h.assert_called_once_with(task)
 
+    def test_collection_requests(self):
+        for task_type in timer.asset_collections.REQUEST_TASKS:
+            with self.subTest(task_type):
+                self._assert_dispatch(
+                    make_task(task_type=task_type),
+                    timer.asset_collections,
+                    "handle_request_task",
+                )
+
+    def test_collection_assets_search(self):
+        self._assert_dispatch(
+            make_task(task_type=timer.asset_collections.TASK_SEARCH_ASSETS),
+            timer.asset_collections,
+            "handle_search_assets_task",
+        )
+
     def test_settings_broadcast(self):
         task = make_task(task_type="settings")
         with mock.patch.object(timer.client_lib, "handle_settings_task") as h:

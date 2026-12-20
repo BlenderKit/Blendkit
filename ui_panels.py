@@ -42,9 +42,11 @@ from bpy.types import Context, Menu, Panel, UILayout
 from . import (
     addon_updater_ops,
     addon_variants,
+    asset_collections,
     autothumb,
     categories,
     client_lib,
+    collection_membership,
     comments_utils,
     datas,
     download,
@@ -120,6 +122,27 @@ INVALID_TOKENS = {
 }
 
 last_time_overlay_panel_active = 0.0
+
+
+def draw_collections_buttons(layout: bpy.types.UILayout) -> None:
+    """Draw buttons that show the user's collections in the asset bar.
+
+    Args:
+        layout: Layout to draw into.
+    """
+    if not utils.user_logged_in():
+        return
+    row = layout.row(align=True)
+    op = row.operator(
+        "wm.blenderkit_show_collections",
+        text="Bookmarked collections",
+        icon="OUTLINER_COLLECTION",
+    )
+    op.scope = "bookmarked"
+    op = row.operator(
+        "wm.blenderkit_show_collections", text="Mine", icon="OUTLINER_COLLECTION"
+    )
+    op.scope = "mine"
 
 
 def set_overlay_panel_active():
@@ -680,6 +703,13 @@ def draw_panel_author_search(self, context):
     utils.label_multiline(layout, text=author_props.report)
 
 
+def draw_panel_collection_search(self, context):
+    wm = context.window_manager
+    layout = self.layout
+    draw_search_text_field(layout, wm.blenderkitUI, context)
+    utils.label_multiline(layout, text=wm.blenderkit_collection.report)
+
+
 def draw_panel_nodegroup_upload(self, context):
     layout = self.layout
     ui_props = bpy.context.window_manager.blenderkitUI
@@ -743,6 +773,7 @@ def draw_common_filters(layout: UILayout, ui_props: "BlenderKitUIProps"):
     row = layout.row()
     row.prop(ui_props, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS")
     row.prop(ui_props, "own_only", icon="USER")
+    draw_collections_buttons(layout)
     if ui_props.own_only:
         layout.prop(ui_props, "own_verification_status", text="Status", icon="LOCKED")
     layout.prop(ui_props, "free_only")
@@ -1302,7 +1333,7 @@ def draw_rating_asset(self, context, layout, index=0):
 
     col = layout.box()
 
-    directory = paths.get_temp_dir(f"{self.asset_data['assetType']}_search")
+    directory = paths.get_thumbnail_dir(self.asset_data)
     tpath = os.path.join(directory, self.asset_data["thumbnail_small"])
     for image in bpy.data.images:
         if image.filepath == tpath:
@@ -2056,6 +2087,7 @@ class VIEW3D_PT_blenderkit_advanced_model_search(Panel):
         row = layout.row()
         row.prop(ui_props, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS")
         row.prop(ui_props, "own_only", icon="USER")
+        draw_collections_buttons(layout)
         if ui_props.own_only:
             layout.prop(
                 ui_props, "own_verification_status", text="Status", icon="LOCKED"
@@ -2148,6 +2180,7 @@ class VIEW3D_PT_blenderkit_advanced_material_search(Panel):
         row = layout.row()
         row.prop(ui_props, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS")
         row.prop(ui_props, "own_only", icon="USER")
+        draw_collections_buttons(layout)
         if ui_props.own_only:
             layout.prop(
                 ui_props, "own_verification_status", text="Status", icon="LOCKED"
@@ -2328,6 +2361,34 @@ class VIEW3D_PT_blenderkit_advanced_author_search(Panel):
         draw_common_filters(self.layout, ui_props)
 
 
+class VIEW3D_PT_blenderkit_advanced_collection_search(Panel):
+    bl_category = "Blendkit"
+    bl_idname = "VIEW3D_PT_blenderkit_advanced_collection_search"
+    bl_parent_id = "VIEW3D_PT_blenderkit_unified"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_label = "Search filters"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        ui_props = bpy.context.window_manager.blenderkitUI
+        if not global_vars.CLIENT_RUNNING:
+            return False
+        return ui_props.down_up == "SEARCH" and ui_props.asset_type == "COLLECTION"
+
+    def draw(self, context):
+        set_overlay_panel_active()
+        wm = bpy.context.window_manager
+        col = self.layout.column(align=True)
+        col.label(text="Show")
+        col.prop(wm.blenderkit_collection, "collection_scope", expand=True)
+        self.layout.prop(wm.blenderkit_collection, "collection_order")
+        self.layout.prop(
+            wm.blenderkitUI, "search_bookmarks", text="Bookmarks", icon="BOOKMARKS"
+        )
+
+
 class VIEW3D_PT_blenderkit_advanced_printable_search(Panel):
     bl_category = "Blendkit"
     bl_idname = "VIEW3D_PT_blenderkit_advanced_printable_search"
@@ -2366,7 +2427,8 @@ class VIEW3D_PT_blenderkit_categories(Panel):
         ui_props = bpy.context.window_manager.blenderkitUI
         if not global_vars.CLIENT_RUNNING:
             return False
-        return ui_props.down_up == "SEARCH"
+        # Collections have no categories.
+        return ui_props.down_up == "SEARCH" and ui_props.asset_type != "COLLECTION"
 
     def draw(self, context):
         # measure time since last dropdown activation/ mouse hover e.t.c.
@@ -2587,6 +2649,9 @@ class VIEW3D_PT_blenderkit_unified(Panel):
         if ui_props.asset_type == "AUTHOR":
             return draw_panel_author_search(self, context)
 
+        if ui_props.asset_type == "COLLECTION":
+            return draw_panel_collection_search(self, context)
+
     def draw_upload(self, context, layout, ui_props):
         obj = utils.get_active_asset()
         props = getattr(obj, "blenderkit", None)
@@ -2642,6 +2707,10 @@ class VIEW3D_PT_blenderkit_unified(Panel):
 
         if ui_props.asset_type == "AUTHOR":
             layout.label(text="Author profiles are search-only.")
+            return
+
+        if ui_props.asset_type == "COLLECTION":
+            layout.label(text="Collections are created on the website.")
             return
 
 
@@ -2953,6 +3022,7 @@ def draw_asset_context_menu(
             "wm.blenderkit_bookmark_asset", text=text, icon_value=pcoll[icon].icon_id
         )
         op.asset_id = asset_data["id"]
+        collection_membership.draw_button(layout, asset_data)
 
     if from_panel and asset_data.get("assetType") != "author":
         op = layout.operator(
@@ -3342,6 +3412,9 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
     width = 800
 
     variant_asset_data: StringProperty(options={"SKIP_SAVE"})
+    # Shows this asset instead of the active search result, for assets shown
+    # outside the search results (e.g. in a collection's mini asset bar).
+    asset_base_id: StringProperty(options={"SKIP_SAVE"})
 
     def variant_items(self, context):
         return addon_variants.variant_enum_items(self.variant_asset_data)
@@ -3382,6 +3455,9 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         return True
 
     def draw_menu(self, context, layout):
+        if asset_collections.is_collection(self.asset_data):
+            asset_collections.draw_popup_menu(layout, self.asset_data)
+            return
         draw_asset_context_menu(layout, context, self.asset_data, from_panel=False)
 
     def draw_property(
@@ -3511,10 +3587,15 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
                 op = row.operator(
                     "wm.blenderkit_url", text="See Full Description", icon="URL"
                 )
-                op.url = paths.get_asset_gallery_url(
-                    self.asset_data.get("parentAssetBaseId")
-                    or self.asset_data["assetBaseId"]
-                )
+                if asset_collections.is_collection(self.asset_data):
+                    op.url = asset_collections.collection_page_url(
+                        self.asset_data["id"]
+                    )
+                else:
+                    op.url = paths.get_asset_gallery_url(
+                        self.asset_data.get("parentAssetBaseId")
+                        or self.asset_data["assetBaseId"]
+                    )
                 op.tooltip = "Read full description on website"
             box.separator()
 
@@ -3904,7 +3985,10 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         image_split = 0.25
         text_width = width
         authors = global_vars.BKIT_AUTHORS
-        author_id = int(self.asset_data["author"]["id"])
+        try:
+            author_id = int(self.asset_data["author"]["id"])
+        except (KeyError, TypeError, ValueError):
+            return
         author = authors.get(author_id)
         if author is None:
             return
@@ -4217,7 +4301,9 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
 
         row.scale_y = 3
         ui_props = bpy.context.window_manager.blenderkitUI
-        if self.asset_data.get("structure") == "variant_parent":
+        if asset_collections.is_collection(self.asset_data):
+            asset_collections.draw_popup_main_button(row, self.asset_data)
+        elif self.asset_data.get("structure") == "variant_parent":
             selected = addon_variants.selected_variant(self.asset_data, self.variant_id)
             if selected is None:
                 row.label(text="No public variants available", icon="INFO")
@@ -4287,6 +4373,9 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
             else:
                 col.label(text="No public variants available", icon="INFO")
                 self.draw_description(col, width=width_left)
+        elif asset_collections.is_collection(self.asset_data):
+            self.draw_description(col, width=width_left)
+            asset_collections.draw_popup_properties(col, self.asset_data)
         else:
             self.draw_description(col, width=width_left)
             self.draw_properties(col, width=width_left)
@@ -4303,11 +4392,15 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         top_drag_bar = layout.box()
         bcats = global_vars.DATA["bkit_categories"]
 
-        cat_path = categories.get_category_path(bcats, self.asset_data["category"])[1:]
-
-        cat_path_names = categories.get_category_name_path(
-            bcats, self.asset_data["category"]
-        )[1:]
+        if asset_collections.is_collection(self.asset_data):
+            cat_path, cat_path_names = [], []  # collections have no category
+        else:
+            cat_path = categories.get_category_path(bcats, self.asset_data["category"])[
+                1:
+            ]
+            cat_path_names = categories.get_category_name_path(
+                bcats, self.asset_data["category"]
+            )[1:]
 
         aname = self.asset_data["displayName"]
         aname = aname[0].upper() + aname[1:]
@@ -4501,8 +4594,8 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
 
         if utils.user_is_owner(asset_data=self.asset_data):
             pass  # do not draw ratings for owners of assets - doesn't make sense
-        elif self.asset_data.get("assetType") == "author":
-            pass  # authors are excluded from rating
+        elif self.asset_data.get("assetType") in ("author", "collection"):
+            pass  # authors and collections are not rated
         elif self.asset_data.get("assetType") == "addon":
             # Add-ons can only be rated once they are installed (validators exempt).
             if download.can_rate_addon(
@@ -4531,6 +4624,8 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
 
         tip_box = layout.box()
         tip_box.label(text=self.tip)
+        if asset_collections.is_collection(self.asset_data):
+            return  # collections have no comments
         # comments
         ui_props = bpy.context.window_manager.blenderkitUI
         if ui_props.reply_id == 0:
@@ -4549,9 +4644,14 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         ui_props.draw_tooltip = False
         ui_props.reply_id = 0
 
-        history_step = search.get_active_history_step()
-        sr = history_step.get("search_results", [])
-        asset_data = sr[ui_props.active_index]
+        if self.asset_base_id:
+            asset_data = search.get_known_asset(self.asset_base_id)
+            if asset_data is None:
+                return {"CANCELLED"}
+        else:
+            history_step = search.get_active_history_step()
+            sr = history_step.get("search_results", [])
+            asset_data = sr[ui_props.active_index]
         self.asset_data = asset_data
         selected = addon_variants.selected_variant(asset_data)
         if selected:
@@ -4577,17 +4677,28 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
         self.asset_type = asset_data["assetType"]
         self.asset_id = asset_data["id"]
 
-        author_id = int(asset_data["author"]["id"])
+        try:
+            author_id = int(asset_data["author"]["id"])
+        except (KeyError, TypeError, ValueError):
+            author_id = None
         author = global_vars.BKIT_AUTHORS.get(author_id)
         if author and author.gravatarImg and author.gravatarHash:
             self.gimg = utils.get_hidden_image(author.gravatarImg, author.gravatarHash)
 
         self.tip = f"Tip: {random.choice(global_vars.TIPS)[0]}"
+        # Collections are neither rated nor commented.
+        is_collection = asset_collections.is_collection(asset_data)
 
-        if utils.user_logged_in() and asset_data.get("assetType") != "author":
+        if (
+            utils.user_logged_in()
+            and asset_data.get("assetType") != "author"
+            and not is_collection
+        ):
             ratings_utils.ensure_rating(self.asset_id)
             # pre-fill ratings
             self.prefill_ratings()
+            if collection_membership.can_collect(asset_data):
+                collection_membership.load(asset_data["assetBaseId"])
 
         user_preferences = bpy.context.preferences.addons[__package__].preferences
         if (
@@ -4597,7 +4708,7 @@ class AssetPopupCard(bpy.types.Operator, ratings_utils.RatingProperties):
             user_preferences.asset_popup_counter += 1
         # get comments
         api_key = user_preferences.api_key
-        if asset_data.get("assetType") != "author":
+        if asset_data.get("assetType") != "author" and not is_collection:
             # always get fresh comments for the asset, as they can change frequently
             client_lib.get_comments(asset_data["assetBaseId"], api_key)
             comments = global_vars.DATA.get("asset comments", {}).get(
@@ -5004,6 +5115,7 @@ def header_search_draw(self, context):
         "PRINTABLE": wm.blenderkit_printables,
         "ADDON": wm.blenderkit_addon,
         "AUTHOR": wm.blenderkit_author,
+        "COLLECTION": wm.blenderkit_collection,
     }
     props = props_dict[ui_props.asset_type]
     pcoll = icons.icon_collections["main"]
@@ -5019,6 +5131,7 @@ def header_search_draw(self, context):
         "NODEGROUP": "NODETREE",
         "ADDON": "PLUGIN",
         "AUTHOR": pcoll["asset_type_author"].icon_id,
+        "COLLECTION": pcoll["asset_type_collection"].icon_id,
     }
 
     asset_type_icon = icons_dict[ui_props.asset_type]
@@ -5073,19 +5186,21 @@ def header_search_draw(self, context):
     )  # Ensure search field is drawn in HDR search panel
 
     layout.prop(ui_props, "search_bookmarks", text="", icon="BOOKMARKS")
-    if (
-        props.search_category == ui_props.asset_type.lower()
-        or props.search_category == ""
-    ):
-        icon_id = pcoll["categories"].icon_id
-    else:
-        icon_id = pcoll["categories_active"].icon_id
+    # Collections have no categories.
+    if ui_props.asset_type != "COLLECTION":
+        if (
+            props.search_category == ui_props.asset_type.lower()
+            or props.search_category == ""
+        ):
+            icon_id = pcoll["categories"].icon_id
+        else:
+            icon_id = pcoll["categories_active"].icon_id
 
-    layout.popover(
-        panel="VIEW3D_PT_blenderkit_categories",
-        text="",
-        icon_value=icon_id,
-    )
+        layout.popover(
+            panel="VIEW3D_PT_blenderkit_categories",
+            text="",
+            icon_value=icon_id,
+        )
 
     # FILTER ICON: filters are default or modified
     if props.use_filters:
@@ -5152,6 +5267,12 @@ def header_search_draw(self, context):
             text="",
             icon_value=icon_id,
         )
+    elif ui_props.asset_type == "COLLECTION":
+        layout.popover(
+            panel="VIEW3D_PT_blenderkit_advanced_collection_search",
+            text="",
+            icon_value=icon_id,
+        )
 
     # NSFW filter shield badge - only for models right now
     if preferences.nsfw_filter and ui_props.asset_type == "MODEL":
@@ -5169,7 +5290,8 @@ def header_search_draw(self, context):
             "wm.show_notifications", text="", icon_value=pcoll["bell"].icon_id
         )
 
-    if utils.profile_is_validator():
+    # Collections have no verification status.
+    if utils.profile_is_validator() and ui_props.asset_type != "COLLECTION":
         search_props = utils.get_search_props()
         layout.prop(search_props, "search_verification_status", text="")
 
@@ -5192,6 +5314,7 @@ class NodegroupDropDialog(bpy.types.Operator):
 
     # Store the parameters needed for the download
     asset_search_index: IntProperty(default=-1)  # type: ignore[valid-type]
+    asset_base_id: StringProperty(default="")  # type: ignore[valid-type]
     target_object_name: StringProperty(default="")  # type: ignore[valid-type]
     snapped_location: FloatVectorProperty(size=3)  # type: ignore[valid-type]
     snapped_rotation: FloatVectorProperty(size=3)  # type: ignore[valid-type]
@@ -5234,9 +5357,12 @@ class NodegroupDropDialog(bpy.types.Operator):
 
         # Get asset data for display
         sr = search.get_search_results()
-        if self.asset_search_index >= 0 and self.asset_search_index < len(sr):
+        asset_data = None
+        if self.asset_base_id:
+            asset_data = search.get_known_asset(self.asset_base_id)
+        elif self.asset_search_index >= 0 and self.asset_search_index < len(sr):
             asset_data = sr[self.asset_search_index]
-
+        if asset_data is not None:
             col = layout.column(align=True)
             col.label(text=f"Adding nodegroup: {asset_data['displayName']}")
 
@@ -5335,6 +5461,7 @@ class NodegroupDropDialog(bpy.types.Operator):
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
                 asset_index=self.asset_search_index,
+                asset_base_id=self.asset_base_id,
                 node_x=self.node_x,
                 node_y=self.node_y,
                 target_object=target_object,
@@ -5346,6 +5473,7 @@ class NodegroupDropDialog(bpy.types.Operator):
             bpy.ops.scene.blenderkit_download(
                 "EXEC_DEFAULT",
                 asset_index=self.asset_search_index,
+                asset_base_id=self.asset_base_id,
                 model_location=self.snapped_location,
                 model_rotation=self.snapped_rotation,
                 target_object=target_object,
@@ -5379,6 +5507,7 @@ classes = (
     VIEW3D_PT_blenderkit_advanced_nodegroup_search,
     VIEW3D_PT_blenderkit_advanced_addon_search,
     VIEW3D_PT_blenderkit_advanced_author_search,
+    VIEW3D_PT_blenderkit_advanced_collection_search,
     VIEW3D_PT_blenderkit_advanced_printable_search,
     VIEW3D_PT_blenderkit_categories,
     VIEW3D_PT_blenderkit_import_settings,

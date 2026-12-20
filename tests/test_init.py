@@ -86,6 +86,7 @@ class Test01Registration(unittest.TestCase):
             "assetbar_follows_cursor": user_preferences.assetbar_follows_cursor,
             "proxor_enabled": user_preferences.proxor_enabled,
             "rating_nudge_enabled": user_preferences.rating_nudge_enabled,
+            "collection_click": user_preferences.collection_click,
             "comments_order": user_preferences.comments_order,
             # NETWORK
             "client_port": user_preferences.client_port,

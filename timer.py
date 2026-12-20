@@ -29,12 +29,14 @@ import requests
 
 from . import (
     addon_updater_ops,
+    asset_collections,
     bg_blender,
     bkit_oauth,
     categories,
     client_lib,
     client_tasks,
     client_thread,
+    collection_membership,
     comments_utils,
     disclaimer_op,
     download,
@@ -668,6 +670,14 @@ def handle_task(task: client_tasks.Task):
     # HANDLE BOOKMARKS
     if task.task_type == "ratings/get_bookmarks":
         return ratings_utils.handle_get_bookmarks_task(task)
+
+    # HANDLE COLLECTIONS
+    if task.task_type == asset_collections.TASK_SEARCH_ASSETS:
+        return asset_collections.handle_search_assets_task(task)
+    if task.task_type in asset_collections.REQUEST_TASKS:
+        return asset_collections.handle_request_task(task)
+    if task.task_type in collection_membership.REQUEST_TASKS:
+        return collection_membership.handle_request_task(task)
 
     # HANDLE NONBLOCKING_REQUEST
     if task.task_type == "wrappers/nonblocking_request":

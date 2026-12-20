@@ -167,7 +167,9 @@ class TestAddonVariants(unittest.TestCase):
             "canDownload": False,
         }
         operator = type(
-            "DragStub", (), {"active_operator_id": None, "asset_search_index": 0}
+            "DragStub",
+            (),
+            {"active_operator_id": None, "asset_search_index": 0, "asset_base_id": ""},
         )()
         context = Mock()
         context.window_manager.blenderkitUI.dragging = False

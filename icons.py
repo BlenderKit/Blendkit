@@ -26,6 +26,15 @@ import bpy
 # however in this example we only store "main"
 icon_collections = {}
 
+icons_load_count = 0
+"""How many times the icons were loaded in this Blender session.
+
+Icon ids change whenever the icons are loaded again (e.g. when the add-on is
+registered twice without being re-imported). Enum item caches holding icon ids
+must include this in their cache key, or Blender draws the stale ids as missing
+icons. Read it as ``icons.icons_load_count``; importing the name copies it.
+"""
+
 icons_read = {
     "free_plan.png": "free",
     "full_plan.png": "full",
@@ -60,6 +69,7 @@ icons_read = {
     "logo_youtube.png": "logo_youtube",
     "asset_type_printable.png": "asset_type_printable",
     "asset_type_author.png": "asset_type_author",
+    "asset_type_collection.png": "asset_type_collection",
 }
 
 # fill the icon_collections["previews"] with icons of numbers for complexity rating
@@ -109,6 +119,9 @@ def register_icons():
     # Note that preview collections returned by bpy.utils.previews
     # are regular py objects - you can use them to store custom data.
     import bpy.utils.previews
+
+    global icons_load_count
+    icons_load_count += 1
 
     pcoll = bpy.utils.previews.new()
 

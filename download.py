@@ -2732,6 +2732,10 @@ class BlenderkitDownloadOperator(bpy.types.Operator):
             asset_data = scene["assets used"][asset_base_id].to_dict()
             return asset_data
 
+        known_asset = search.get_known_asset(asset_base_id)
+        if known_asset is not None:
+            return known_asset
+
         # when not in scene nor in search results, we need to get it from the server
         params = {"asset_base_id": self.asset_base_id}
         preferences = bpy.context.preferences.addons[__package__].preferences
@@ -2890,6 +2894,7 @@ class BlenderkitDownloadOperator(bpy.types.Operator):
                 bpy.ops.wm.blenderkit_nodegroup_drop_dialog(
                     "INVOKE_DEFAULT",
                     asset_search_index=self.asset_index,
+                    asset_base_id=self.asset_base_id,
                     target_object_name=target_object_name,
                     snapped_location=self.model_location,
                     snapped_rotation=self.model_rotation,
