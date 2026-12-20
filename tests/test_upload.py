@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import bpy
 
@@ -67,3 +69,40 @@ class TestCheckTagsFormat(unittest.TestCase):
         result, problematic_tags = upload.check_tags_format(tags_string)
         self.assertFalse(result)
         self.assertEqual(problematic_tags, ["červená"])
+
+
+class TestUploadSetWireThumbnail(unittest.TestCase):
+    """The wireframe thumbnail belongs only to assets using model upload props."""
+
+    def _upload_set(self, asset_type, props):
+        operator = SimpleNamespace(
+            asset_type=asset_type, reupload=False, main_file=False, report=mock.Mock()
+        )
+        with (
+            mock.patch.object(upload, "bpy"),
+            mock.patch.object(upload.os.path, "exists", return_value=True),
+            mock.patch.object(upload.utils, "get_upload_props", return_value=props),
+            mock.patch.object(upload.utils, "experimental_enabled", return_value=True),
+            mock.patch.object(
+                upload, "prepare_asset_data", return_value=(False, None, None)
+            ) as prepare,
+        ):
+            upload.UploadOperator.execute(operator, None)
+        return prepare.call_args.kwargs["upload_set"]
+
+    def test_scene_without_wire_thumbnail_property(self):
+        props = bpy.context.scene.blenderkit
+        self.assertFalse(hasattr(props, "wire_thumbnail"))
+        props = SimpleNamespace(report="", upload_state="")
+        self.assertNotIn("wire_thumbnail", self._upload_set("SCENE", props))
+
+    def test_model_and_printable_include_wire_thumbnail(self):
+        for asset_type in ("MODEL", "PRINTABLE"):
+            with self.subTest(asset_type=asset_type):
+                props = SimpleNamespace(
+                    report="",
+                    upload_state="",
+                    photo_thumbnail="",
+                    wire_thumbnail="wire.jpg",
+                )
+                self.assertIn("wire_thumbnail", self._upload_set(asset_type, props))
