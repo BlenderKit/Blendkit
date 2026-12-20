@@ -386,11 +386,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
                 props.photo_thumbnail
             )
         # Add wire thumbnail path to export_data for models and printable assets
-        if (
-            utils.experimental_enabled()
-            and asset_type in ("MODEL", "SCENE", "PRINTABLE")
-            and props.wire_thumbnail
-        ):
+        if utils.experimental_enabled() and props.wire_thumbnail:
             export_data["wire_thumbnail_path"] = bpy.path.abspath(props.wire_thumbnail)
 
         eval_path_computing = (
@@ -1650,10 +1646,11 @@ class UploadOperator(Operator):
             if self.asset_type == "PRINTABLE" and props.photo_thumbnail:
                 upload_set.append("photo_thumbnail")
 
-            # add wire_thumbnail for models only when a valid image is provided
+            # add wire_thumbnail only when a valid image is provided,
+            # only model upload props (MODEL, PRINTABLE) define it
             if (
                 wire_upload_enabled
-                and self.asset_type in {"MODEL", "SCENE", "PRINTABLE"}
+                and self.asset_type in {"MODEL", "PRINTABLE"}
                 and props.wire_thumbnail
                 and os.path.exists(bpy.path.abspath(props.wire_thumbnail))
             ):
@@ -1717,10 +1714,9 @@ class UploadOperator(Operator):
             if self.asset_type == "PRINTABLE":
                 layout.prop(self, "photo_thumbnail")
 
-            # Show wire_thumbnail option for models, scenes, and printable assets
+            # Show wire_thumbnail option for models and printable assets
             if utils.experimental_enabled() and self.asset_type in {
                 "MODEL",
-                "SCENE",
                 "PRINTABLE",
             }:
                 layout.prop(self, "wire_thumbnail")
