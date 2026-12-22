@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bump-version.py"
@@ -40,14 +42,14 @@ class TestBumpVersion(unittest.TestCase):
     def assert_rejected_without_changes(self, init, manifest):
         self.write_sources(init, manifest)
         with self.assertRaises(ValueError):
-            bump_version.bump_version(self.root, date(2026, 10, 7))
+            bump_version.bump_version(self.root, date(2026, 10, 7), "patch")
         self.assertEqual((self.root / "__init__.py").read_bytes(), init.encode("utf-8"))
         self.assertEqual(
             (self.root / "blender_manifest.toml").read_bytes(), manifest.encode("utf-8")
         )
 
     def test_updates_all_declarations_and_preserves_other_content(self):
-        result = bump_version.bump_version(self.root, date(2026, 10, 7))
+        result = bump_version.bump_version(self.root, date(2026, 10, 7), "patch")
         self.assertEqual(result, "3.21.4.261007")
         self.assertEqual(
             (self.root / "__init__.py").read_text(encoding="utf-8"),
@@ -58,9 +60,40 @@ class TestBumpVersion(unittest.TestCase):
             MANIFEST.replace("3.21.3-261002", "3.21.4-261007"),
         )
 
+    def test_minor_is_default_and_resets_patch(self):
+        result = bump_version.bump_version(self.root, date(2026, 10, 7))
+        self.assertEqual(result, "3.22.0.261007")
+        self.assertEqual(
+            (self.root / "__init__.py").read_text(encoding="utf-8"),
+            INIT.replace("3, 21, 3, 261002", "3, 22, 0, 261007"),
+        )
+        self.assertIn(
+            'version = "3.22.0-261007"',
+            (self.root / "blender_manifest.toml").read_text(encoding="utf-8"),
+        )
+
+    def test_follows_last_gold_release(self):
+        tags = "v3.9.1.250101\nv3.22.0.261222\nv3.23.0.261224-beta\nv3.21.14.261222\n"
+        with mock.patch.object(
+            bump_version.subprocess, "run", return_value=SimpleNamespace(stdout=tags)
+        ):
+            released = bump_version.last_release(self.root)
+        self.assertEqual(released, (3, 22, 0))
+        self.assertEqual(
+            bump_version.bump_version(self.root, date(2026, 12, 30), released=released),
+            "3.23.0.261230",
+        )
+
+    def test_missing_release_tags(self):
+        with mock.patch.object(
+            bump_version.subprocess, "run", return_value=SimpleNamespace(stdout="")
+        ):
+            with self.assertRaises(ValueError):
+                bump_version.last_release(self.root)
+
     def test_preserves_crlf(self):
         self.write_sources(INIT.replace("\n", "\r\n"), MANIFEST.replace("\n", "\r\n"))
-        bump_version.bump_version(self.root, date(2026, 10, 7))
+        bump_version.bump_version(self.root, date(2026, 10, 7), "patch")
         self.assertEqual(
             (self.root / "__init__.py").read_bytes(),
             INIT.replace("3, 21, 3, 261002", "3, 21, 4, 261007")
@@ -80,17 +113,17 @@ class TestBumpVersion(unittest.TestCase):
             MANIFEST.replace("3.21.3", "3.21.99"),
         )
         self.assertEqual(
-            bump_version.bump_version(self.root, date(2028, 2, 29)),
+            bump_version.bump_version(self.root, date(2028, 2, 29), "patch"),
             "3.21.100.280229",
         )
 
     def test_date_with_leading_zero_remains_readable_on_next_bump(self):
         self.assertEqual(
-            bump_version.bump_version(self.root, date(2009, 1, 2)),
+            bump_version.bump_version(self.root, date(2009, 1, 2), "patch"),
             "3.21.4.090102",
         )
         self.assertEqual(
-            bump_version.bump_version(self.root, date(2009, 1, 3)),
+            bump_version.bump_version(self.root, date(2009, 1, 3), "patch"),
             "3.21.5.090103",
         )
         compile(
@@ -127,7 +160,7 @@ class TestBumpVersion(unittest.TestCase):
         for year in (1999, 2100):
             with self.subTest(year=year):
                 with self.assertRaises(ValueError):
-                    bump_version.bump_version(self.root, date(year, 1, 1))
+                    bump_version.bump_version(self.root, date(year, 1, 1), "patch")
                 self.assertEqual(
                     (self.root / "__init__.py").read_bytes(), INIT.encode("utf-8")
                 )

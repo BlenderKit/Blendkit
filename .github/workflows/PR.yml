@@ -1,8 +1,11 @@
-name: PR
+name: CI
 
 on:
   pull_request:
     branches: [ '**' ]
+  push:
+    branches: [ main ]
+  workflow_call: # used by the Release workflow
   workflow_dispatch:
 
 jobs:
@@ -34,7 +37,7 @@ jobs:
       - name: Store the build
         uses: actions/upload-artifact@v7
         with:
-          name: blenderkit-PR${{ github.event.pull_request.number }}-${{ github.sha }}
+          name: blenderkit-${{ github.event.pull_request.number && format('PR{0}', github.event.pull_request.number) || 'build' }}-${{ github.sha }}
           path: |
             out
             !out/blenderkit.zip
