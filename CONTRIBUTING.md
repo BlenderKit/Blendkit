@@ -76,17 +76,18 @@ Communication between Client and Server currently happens also in one way Client
 
 ## Development
 
-### Preparing a patch release
+### Preparing a release
 
-In GitHub **Actions**, select **Bump add-on patch version** and click **Run workflow**.
-The action always reads the repository's default branch, increments only the patch
-number, and sets the date to today's UTC date in `YYMMDD` format. It updates
+In GitHub **Actions**, select **Bump add-on version** and click **Run workflow**. Keep
+`minor` for a normal release, or choose `patch` for a hotfix.
+The action always reads the repository's default branch, raises the chosen number
+(`minor` resets the patch to 0), and sets the date to today's UTC date in `YYMMDD` format. It updates
 `bl_info["version"]` and `VERSION` in `__init__.py`, plus `version` in
 `blender_manifest.toml`. It fails without changing version metadata if those
 declarations disagree or are missing.
 
 The action opens a PR from `automation/bump-addon-version-X.Y.Z.YYMMDD` to the
-default branch (for example, `automation/bump-addon-version-3.21.4.261007`).
+default branch (for example, `automation/bump-addon-version-3.22.0.261007`).
 Including both the version and date keeps subsequent releases distinct, even
 when prepared on the same day. Reruns with the same target version and UTC date
 update the same PR. A different date or target version creates a new branch and

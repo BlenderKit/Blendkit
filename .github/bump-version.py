@@ -1,4 +1,4 @@
-"""Bump the add-on patch version without importing Blender."""
+"""Bump the add-on version without importing Blender."""
 
 import argparse
 import re
@@ -26,8 +26,8 @@ def replace_version(content: str, match: re.Match[str], value: str) -> str:
     return content[:start] + value + content[end:]
 
 
-def bump_version(root: Path, release_date: date) -> str:
-    """Validate all declarations before updating the patch number and date."""
+def bump_version(root: Path, release_date: date, part: str = "minor") -> str:
+    """Validate all declarations before raising the minor or patch number and the date."""
     init_path = root / "__init__.py"
     manifest_path = root / "blender_manifest.toml"
     with init_path.open(encoding="utf-8", newline="") as source:
@@ -56,15 +56,16 @@ def bump_version(root: Path, release_date: date) -> str:
 
     major, minor, patch, _ = bl_info_parts
     date_stamp = release_date.strftime("%y%m%d")
-    new_version = f"{major}.{minor}.{patch + 1}.{date_stamp}"
-    tuple_value = f"{major}, {minor}, {patch + 1}, {int(date_stamp)}"
+    minor, patch = (minor, patch + 1) if part == "patch" else (minor + 1, 0)
+    new_version = f"{major}.{minor}.{patch}.{date_stamp}"
+    tuple_value = f"{major}, {minor}, {patch}, {int(date_stamp)}"
     # Replace from the end so earlier match offsets remain valid.
     for match in sorted(
         (bl_info, version), key=lambda item: item.start(), reverse=True
     ):
         init_content = replace_version(init_content, match, tuple_value)
     manifest_content = replace_version(
-        manifest_content, manifest, f"{major}.{minor}.{patch + 1}-{date_stamp}"
+        manifest_content, manifest, f"{major}.{minor}.{patch}-{date_stamp}"
     )
 
     with init_path.open("w", encoding="utf-8", newline="") as target:
@@ -80,9 +81,10 @@ def main() -> None:
     parser.add_argument(
         "--root", type=Path, default=Path(__file__).resolve().parent.parent
     )
+    parser.add_argument("--part", choices=("minor", "patch"), default="minor")
     args = parser.parse_args()
     try:
-        version = bump_version(args.root, datetime.now(timezone.utc).date())
+        version = bump_version(args.root, datetime.now(timezone.utc).date(), args.part)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(version)

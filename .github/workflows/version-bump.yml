@@ -1,7 +1,14 @@
-name: Bump add-on patch version
+name: Bump add-on version
 
 on:
   workflow_dispatch:
+    inputs:
+      part:
+        type: choice
+        description: Number to raise (patch only for hotfixes)
+        options:
+        - minor
+        - patch
 
 permissions:
   contents: write
@@ -26,10 +33,10 @@ jobs:
       - name: Test version bump helper
         run: python -m unittest discover -s .github/tests -p test_bump_version.py -v
 
-      - name: Bump patch version and UTC release date
+      - name: Bump version and UTC release date
         id: version
         run: |
-          version=$(python .github/bump-version.py)
+          version=$(python .github/bump-version.py --part "${{ inputs.part }}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Create or update version bump PR
@@ -48,7 +55,7 @@ jobs:
             Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
           title: "chore: bump add-on version to ${{ steps.version.outputs.version }}"
           body: |
-            Increment the add-on patch version and set the release date to today's UTC date (YYMMDD).
+            Raise the add-on ${{ inputs.part }} version and set the release date to today's UTC date (YYMMDD).
 
             Updated declarations:
             - `bl_info["version"]` in `__init__.py`
