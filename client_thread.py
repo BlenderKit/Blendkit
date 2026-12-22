@@ -216,12 +216,12 @@ def stop(timeout: float = 1.0) -> None:
 
 
 def _do_post(url: str, data: dict, timeout: Tuple[float, float]) -> None:
-    with requests.Session() as session:
+    with client_lib.ClientSession() as session:
         session.post(url, json=data, timeout=timeout, proxies=NO_PROXIES)
 
 
 def _do_get(url: str, data: dict, timeout: Tuple[float, float]) -> None:
-    with requests.Session() as session:
+    with client_lib.ClientSession() as session:
         session.get(url, json=data, timeout=timeout, proxies=NO_PROXIES)
 
 
@@ -270,8 +270,8 @@ def _poll_reports() -> None:
     last_exception: Optional[BaseException] = None
     for try_url in urls_to_try:
         try:
-            with requests.Session() as session:
-                resp = session.get(
+            with client_lib.ClientSession() as session:
+                resp = session.post(
                     try_url, json=data, timeout=POLL_TIMEOUT, proxies=NO_PROXIES
                 )
             if resp.status_code != 200:

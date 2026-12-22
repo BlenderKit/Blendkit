@@ -17,6 +17,7 @@
 # ##### END GPL LICENSE BLOCK #####
 
 import os
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -50,7 +51,7 @@ def client_is_responding() -> tuple[bool, str]:
     """Check whether Blendkit-client is responding."""
     address = client_lib.get_address()
     try:
-        with requests.Session() as session:
+        with client_lib.ClientSession() as session:
             with session.get(
                 address, timeout=client_lib.TIMEOUT, proxies=client_lib.NO_PROXIES
             ) as resp:
@@ -529,25 +530,51 @@ class TestEnsureMinimalData(unittest.TestCase):
         self.assertIsInstance(data, dict)
 
 
+class TestClientSession(unittest.TestCase):
+    """Requests carry the token which the Client on the port has stored."""
+
+    def _sent_token(self, port):
+        with mock.patch.object(requests.Session, "send") as send:
+            with client_lib.ClientSession() as session:
+                session.post(f"http://127.0.0.1:{port}/v1.14/report", json={})
+        return send.call_args.args[0].headers.get(client_lib.TOKEN_HEADER)
+
+    def test_token_is_read_for_each_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [os.path.join(directory, name) for name in ("first", "second")]
+            with mock.patch.object(client_lib, "token_paths", return_value=paths):
+                self.assertIsNone(self._sent_token(1234))
+                for path, token in ((paths[1], "fallback"), (paths[0], "new")):
+                    with open(path, "w") as file:
+                        file.write(token)
+                    self.assertEqual(self._sent_token(1234), token)
+
+    def test_token_paths_are_named_by_port(self):
+        for path in client_lib.token_paths("1234"):
+            self.assertTrue(
+                path.endswith(os.path.join("blendkit_client", "tokens", "1234"))
+            )
+
+
 class TestRequestReport(unittest.TestCase):
     def _make_session(self, resp):
         session = mock.MagicMock()
         session.__enter__.return_value = session
-        session.get.return_value = resp
+        session.post.return_value = resp
         return session
 
     def test_returns_json_on_200(self):
         resp = mock.Mock(status_code=200)
         resp.json.return_value = {"tasks": []}
         session = self._make_session(resp)
-        with mock.patch.object(client_lib.requests, "Session", return_value=session):
+        with mock.patch.object(client_lib, "ClientSession", return_value=session):
             result = client_lib.request_report("http://127.0.0.1:1/report", {})
         self.assertEqual(result, {"tasks": []})
 
     def test_raises_http_error_on_non_200(self):
         resp = mock.Mock(status_code=500, text="boom")
         session = self._make_session(resp)
-        with mock.patch.object(client_lib.requests, "Session", return_value=session):
+        with mock.patch.object(client_lib, "ClientSession", return_value=session):
             with self.assertRaises(requests.HTTPError):
                 client_lib.request_report("http://127.0.0.1:1/report", {})
 
@@ -750,7 +777,7 @@ class TestReportEvent(unittest.TestCase):
         global_vars.CLIENT_VERSION = self._saved_version
 
     def test_posts_event_to_client(self):
-        with mock.patch.object(client_lib.requests, "Session") as session_cls:
+        with mock.patch.object(client_lib, "ClientSession") as session_cls:
             session = session_cls.return_value.__enter__.return_value
             client_lib.report_event("login_started", {"placement": "login_panel"})
         url = session.post.call_args.args[0]
@@ -763,7 +790,7 @@ class TestReportEvent(unittest.TestCase):
 
     def test_never_raises(self):
         with mock.patch.object(
-            client_lib.requests, "Session", side_effect=OSError("no client")
+            client_lib, "ClientSession", side_effect=OSError("no client")
         ):
             client_lib.report_event("login_cancelled")
 
