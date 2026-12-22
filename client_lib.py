@@ -32,6 +32,7 @@ from http.client import responses as http_responses
 from os import path
 from pathlib import Path
 from typing import Optional, Union
+from urllib.parse import urlsplit
 
 import bpy
 import requests
@@ -57,6 +58,48 @@ POLL_TIMEOUT = (0.05, 0.5)
 # subsequent calls (binary path, log path) consistently use the fallback.
 _use_inplace_client: bool = False
 _inplace_notice_shown: bool = False
+
+
+TOKEN_HEADER = "Blendkit-Client-Token"
+
+
+def token_paths(port: Union[str, int, None]) -> list[str]:
+    """Files in which the Client on *port* may store its token, in the order to try.
+
+    Mirrors ``tokenFilePaths`` in bk_client/client/access_token.go.
+    """
+    variable = {"win32": "TEMP", "darwin": "TMPDIR"}.get(
+        sys.platform, "XDG_RUNTIME_DIR"
+    )
+    paths = [path.join(get_client_directory(), "tokens", str(port))]
+    if temp_dir := os.getenv(variable):
+        paths.append(path.join(temp_dir, "blendkit_client", "tokens", str(port)))
+    return paths
+
+
+def token_headers(port: Union[str, int, None]) -> dict[str, str]:
+    """Header with which the Client on *port* accepts requests.
+
+    The token changes when the Client restarts, so it is read for each request.
+    """
+    for token_path in token_paths(port):
+        try:
+            with open(token_path, encoding="utf-8") as file:
+                return {TOKEN_HEADER: file.read()}
+        except OSError:
+            continue
+    return {}
+
+
+class ClientSession(requests.Session):
+    """Session for requests to the Blendkit-Client, which carry its token."""
+
+    def request(self, method, url, **kwargs):
+        headers = {
+            **(kwargs.pop("headers", None) or {}),
+            **token_headers(urlsplit(url).port),
+        }
+        return super().request(method, url, headers=headers, **kwargs)
 
 
 def get_address() -> str:
@@ -274,8 +317,8 @@ def request_report(url: str, data: dict) -> dict:
     """Make HTTP request to /report endpoint. If all goes well a JSON dict is returned.
     If something goes south, this function raises requests.HTTPError or requests.JSONDecodeError.
     """
-    with requests.Session() as session:
-        resp = session.get(url, json=data, timeout=POLL_TIMEOUT, proxies=NO_PROXIES)
+    with ClientSession() as session:
+        resp = session.post(url, json=data, timeout=POLL_TIMEOUT, proxies=NO_PROXIES)
         if resp.status_code != 200:
             # not using resp.raise_for_status() for better message
             raise requests.HTTPError(
@@ -291,7 +334,7 @@ def asset_search(search_data: datas.SearchData):
     bk_logger.info("Starting search request: %s", search_data.urlquery)
 
     search_data = ensure_minimal_data_class(search_data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/blender/asset_search"
         resp = session.post(
             url, json=datas.asdict(search_data), timeout=TIMEOUT, proxies=NO_PROXIES
@@ -304,7 +347,7 @@ def asset_search(search_data: datas.SearchData):
 def asset_download(data):
     """Download specified asset."""
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/blender/asset_download"
         resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp.json()
@@ -313,9 +356,9 @@ def asset_download(data):
 def cancel_download(task_id: str):
     """Cancel the specified task with ID on the Blendkit-Client."""
     data = ensure_minimal_data({"task_id": task_id})
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/blender/cancel_download"
-        resp = session.get(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
+        resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp
 
 
@@ -335,7 +378,7 @@ def asset_prxc_download(
         "scene_uuid": scene_uuid,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/blender/asset_prxc_download"
         resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp.json()
@@ -351,7 +394,7 @@ def asset_upload(upload_data, export_data, upload_set):
         "upload_set": upload_set,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/blender/asset_upload"
         bk_logger.debug("making a request to: %s", url)
         resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
@@ -367,9 +410,9 @@ def download_gravatar_image(author_data: datas.UserProfile) -> requests.Response
         "gravatarHash": author_data.gravatarHash,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/profiles/download_gravatar_image"
-        resp = session.get(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
+        resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp
 
 
@@ -378,8 +421,8 @@ def get_user_profile() -> requests.Response:
     This creates task on Blendkit-Client to fetch data which are later handled once available.
     """
     data = ensure_minimal_data()
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/profiles/get_user_profile",
             json=data,
             timeout=TIMEOUT,
@@ -391,7 +434,7 @@ def get_user_profile() -> requests.Response:
 def get_comments(asset_id, api_key=""):
     """Get all comments on the asset."""
     data = ensure_minimal_data({"asset_id": asset_id})
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/comments/get_comments",
             json=data,
@@ -413,7 +456,7 @@ def create_comment(asset_id, comment_text, api_key, reply_to_id=0, is_validation
         "is_validation": is_validation,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/comments/create_comment",
             json=data,
@@ -430,7 +473,7 @@ def feedback_comment(asset_id, comment_id, api_key, flag="like"):
         "flag": flag,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/comments/feedback_comment",
             json=data,
@@ -447,7 +490,7 @@ def mark_comment_private(asset_id, comment_id, api_key, is_private=False):
         "is_private": is_private,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/comments/mark_comment_private",
             json=data,
@@ -460,7 +503,7 @@ def mark_comment_private(asset_id, comment_id, api_key, is_private=False):
 def mark_notification_read(notification_id):
     """Mark the notification as read on the server."""
     data = ensure_minimal_data({"notification_id": notification_id})
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/notifications/mark_notification_read",
             json=data,
@@ -478,7 +521,7 @@ def report_usages(data: dict) -> requests.Response:
     than the route answers 404, which the caller only logs.
     """
     payload = ensure_minimal_data({"report": data})
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/report_usages",
             json=payload,
@@ -489,7 +532,7 @@ def report_usages(data: dict) -> requests.Response:
 
 def set_usage_data_opt_out(opt_out: bool) -> requests.Response:
     """Store the shared usage-data opt-out in Blendkit-Client, where every host reads it."""
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/settings/set",
             json={"usage_data_opt_out": opt_out},
@@ -547,7 +590,7 @@ def report_event(event: str, data: Optional[dict] = None) -> None:
     """
     payload = ensure_minimal_data({"event": event, "data": data or {}})
     try:
-        with requests.Session() as session:
+        with ClientSession() as session:
             session.post(
                 f"{get_base_url()}/report_event",
                 json=payload,
@@ -561,8 +604,8 @@ def report_event(event: str, data: Optional[dict] = None) -> None:
 # RATINGS
 def get_rating(asset_id: str):
     data = ensure_minimal_data({"asset_id": asset_id})
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/ratings/get_rating",
             json=data,
             timeout=TIMEOUT,
@@ -580,7 +623,7 @@ def send_rating(asset_id: str, rating_type: str, rating_value: Union[str, int]):
         data["rating_value"] = int(rating_value)  # type: ignore
 
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/ratings/send_rating",
             json=data,
@@ -592,8 +635,8 @@ def send_rating(asset_id: str, rating_type: str, rating_value: Union[str, int]):
 def get_not_used_reasons():
     """Fetch the shared "didn't use it" reason choices."""
     data = ensure_minimal_data()
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/ratings/get_not_used_reasons",
             json=data,
             timeout=TIMEOUT,
@@ -604,8 +647,8 @@ def get_not_used_reasons():
 def get_didnt_use(asset_id: str):
     """Fetch the user's "I didn't use this asset" flag for one asset."""
     data = ensure_minimal_data({"asset_id": asset_id})
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/ratings/get_didnt_use",
             json=data,
             timeout=TIMEOUT,
@@ -632,7 +675,7 @@ def send_didnt_use(
             "replace_rating": replace_rating,
         }
     )
-    with requests.Session() as session:
+    with ClientSession() as session:
         return session.post(
             f"{get_base_url()}/ratings/send_didnt_use",
             json=data,
@@ -644,8 +687,8 @@ def send_didnt_use(
 # BOOKMARKS
 def get_bookmarks():
     data = ensure_minimal_data()
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/ratings/get_bookmarks",
             json=data,
             timeout=TIMEOUT,
@@ -668,8 +711,8 @@ def get_download_url(asset_data, scene_id, api_key):
         },
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
-        resp = session.get(
+    with ClientSession() as session:
+        resp = session.post(
             f"{get_base_url()}/wrappers/get_download_url",
             json=data,
             timeout=TIMEOUT,
@@ -692,8 +735,8 @@ def complete_upload_file_blocking(
         "originalFilename": os.path.basename(filepath),  # teoreticky asi nemusi byt
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
-        resp = session.get(
+    with ClientSession() as session:
+        resp = session.post(
             f"{get_base_url()}/wrappers/complete_upload_file_blocking",
             json=data,
             timeout=(1, 600),
@@ -711,8 +754,8 @@ def blocking_file_download(url: str, filepath: str, api_key: str) -> requests.Re
         "filepath": filepath,
     }
     data = ensure_minimal_data(data)
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/wrappers/blocking_file_download",
             json=data,
             timeout=(1, 600),
@@ -738,8 +781,8 @@ def blocking_request(
     }
     if json_data is not None:
         data["json"] = json_data
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/wrappers/blocking_request",
             json=data,
             timeout=timeout,
@@ -777,8 +820,8 @@ def nonblocking_request(
         data["json"] = json_data
     if task_type:
         data["task_type"] = task_type
-    with requests.Session() as session:
-        return session.get(
+    with ClientSession() as session:
+        return session.post(
             f"{get_base_url()}/wrappers/nonblocking_request",
             json=data,
             timeout=TIMEOUT,
@@ -797,7 +840,7 @@ def send_oauth_verification_data(code_verifier, state: str):
             "state": state,
         }
     )
-    with requests.Session() as session:
+    with ClientSession() as session:
         resp = session.post(
             f"{get_base_url()}/oauth2/verification_data",
             json=data,
@@ -813,9 +856,9 @@ def refresh_token(refresh_token, old_api_key):
     """
     bk_logger.info("Calling API token refresh")
     data = ensure_minimal_data({"refresh_token": refresh_token})
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/refresh_token"
-        resp = session.get(
+        resp = session.post(
             url,
             json=data,
             timeout=TIMEOUT,
@@ -828,27 +871,27 @@ def oauth2_logout():
     """Logout from OAUTH2. Blendkit-Client will revoke the token on the server."""
     data = ensure_minimal_data()
     data["refresh_token"] = global_vars.PREFS["api_key_refresh"]
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/oauth2/logout"
-        resp = session.get(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
+        resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp
 
 
 def unsubscribe_addon():
     """Unsubscribe the add-on from the Blendkit-Client. Called when the add-on is disabled, uninstalled or when Blender is closed."""
     data = ensure_minimal_data()
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/blender/unsubscribe_addon"
-        resp = session.get(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
+        resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp
 
 
 def shutdown_client():
     """Request to shutdown the Blendkit-Client."""
     data = ensure_minimal_data()
-    with requests.Session() as session:
+    with ClientSession() as session:
         url = get_base_url() + "/shutdown"
-        resp = session.get(url, data=data, timeout=TIMEOUT, proxies=NO_PROXIES)
+        resp = session.post(url, json=data, timeout=TIMEOUT, proxies=NO_PROXIES)
         return resp
 
 
