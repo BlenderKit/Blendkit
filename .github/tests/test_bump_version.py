@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bump-version.py"
@@ -69,6 +71,25 @@ class TestBumpVersion(unittest.TestCase):
             'version = "3.22.0-261007"',
             (self.root / "blender_manifest.toml").read_text(encoding="utf-8"),
         )
+
+    def test_follows_last_gold_release(self):
+        tags = "v3.9.1.250101\nv3.22.0.261222\nv3.23.0.261224-beta\nv3.21.14.261222\n"
+        with mock.patch.object(
+            bump_version.subprocess, "run", return_value=SimpleNamespace(stdout=tags)
+        ):
+            released = bump_version.last_release(self.root)
+        self.assertEqual(released, (3, 22, 0))
+        self.assertEqual(
+            bump_version.bump_version(self.root, date(2026, 12, 30), released=released),
+            "3.23.0.261230",
+        )
+
+    def test_missing_release_tags(self):
+        with mock.patch.object(
+            bump_version.subprocess, "run", return_value=SimpleNamespace(stdout="")
+        ):
+            with self.assertRaises(ValueError):
+                bump_version.last_release(self.root)
 
     def test_preserves_crlf(self):
         self.write_sources(INIT.replace("\n", "\r\n"), MANIFEST.replace("\n", "\r\n"))

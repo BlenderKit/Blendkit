@@ -76,37 +76,17 @@ Communication between Client and Server currently happens also in one way Client
 
 ## Development
 
-### Preparing a release
+### Making a release
 
-In GitHub **Actions**, select **Bump add-on version** and click **Run workflow**. Keep
-`minor` for a normal release, or choose `patch` for a hotfix.
-The action always reads the repository's default branch, raises the chosen number
-(`minor` resets the patch to 0), and sets the date to today's UTC date in `YYMMDD` format. It updates
-`bl_info["version"]` and `VERSION` in `__init__.py`, plus `version` in
-`blender_manifest.toml`. It fails without changing version metadata if those
-declarations disagree or are missing.
+1. In GitHub **Actions**, select **Release** and click **Run workflow**. Keep `gold` and
+   `minor` for a normal release, or choose `patch` for a hotfix.
+2. When it finishes, check the release notes of the draft in **Releases** and publish it.
 
-The action opens a PR from `automation/bump-addon-version-X.Y.Z.YYMMDD` to the
-default branch (for example, `automation/bump-addon-version-3.22.0.261007`).
-Including both the version and date keeps subsequent releases distinct, even
-when prepared on the same day. Reruns with the same target version and UTC date
-update the same PR. A different date or target version creates a new branch and
-PR; close any superseded bump PR before merging. Review and merge the PR, then run the existing
-**Release** workflow with the version shown in the PR body (`X.Y.Z.YYMMDD`).
-The bump action does not tag, publish, or change the Client/submodule versions.
-
-Repository setup:
-
-- Enable **Settings > Actions > General > Workflow permissions > Allow GitHub
-  Actions to create and approve pull requests** (organization policy must also
-  permit it). The workflow requests `contents: write` and `pull-requests: write`.
-- With the default `GITHUB_TOKEN`, the generated PR does not automatically trigger
-  other workflows. Run the **PR** workflow manually, selecting
-  the generated `automation/bump-addon-version-X.Y.Z.YYMMDD` branch, to validate the bump.
-- To trigger PR checks automatically, optionally configure the repository secret
-  `VERSION_BUMP_TOKEN` with a fine-grained personal access token having access to
-  this repository and **Contents: read/write** and **Pull requests: read/write**.
-  The action uses that token when present; otherwise it uses `GITHUB_TOKEN`.
+The workflow runs all CI checks and builds the add-on. It takes the last gold release tag,
+raises its minor or patch number and adds today's UTC date (`X.Y.Z.YYMMDD`). The version is
+written only to the built zip: `bl_info["version"]` and `VERSION` in `__init__.py`, and
+`version` in `blender_manifest.toml`. The sources keep an older version, raise it there only
+to start a new major version. Tags of other stages end with the stage, e.g. `-beta`.
 
 The helper and its tests do not require Blender or third-party Python packages:
 
@@ -170,7 +150,7 @@ python -m ruff check .
 python -m ruff format . --check --diff
 ```
 
-Both checks are required in PR, main-push, and release workflows. Vendored
+Both checks are required in the CI workflow, which Release runs too. Vendored
 libraries, generated output, cached Client binaries, backup directories, and
 the independently configured `bk_client` and `bk_proxor` submodules are excluded.
 Exclusions also apply to explicit file paths when using the root configuration.
@@ -220,7 +200,7 @@ python -m pydoclint.main --quiet .
 Use `pydoclint.main`, not `python -m pydoclint`, because the pinned release has no
 package-level module entry point. VS Code provides `[PYDOCS] Check All` using the
 repository environment. Ruff import sorting, Ruff formatting, and pydoclint are
-required in the PR, main-push, and release workflows.
+required in the CI workflow, which Release runs too.
 
 
 ## Testing
@@ -280,4 +260,4 @@ The tests and checks which must pass for PR to be accepted are:
 - automated build of the add-on.
 
 Those CI/CD jobs are realized through Github workflows and are defined in `.github/workflows` directory.
-For Pull Requests jobs it is in file: `.github/workflows/PR.yml`.
+The CI workflow for Pull Requests and `main` is in file: `.github/workflows/PR.yml`.

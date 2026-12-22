@@ -1,7 +1,12 @@
-"""Bump the add-on version without importing Blender."""
+"""Set the version of the next release in the add-on sources, without importing Blender.
+
+The Release workflow runs this before the build and does not commit the result. The
+version follows the last gold release tag, or the version in the sources if higher.
+"""
 
 import argparse
 import re
+import subprocess
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -26,7 +31,27 @@ def replace_version(content: str, match: re.Match[str], value: str) -> str:
     return content[:start] + value + content[end:]
 
 
-def bump_version(root: Path, release_date: date, part: str = "minor") -> str:
+def last_release(root: Path) -> tuple[int, ...]:
+    """Return X, Y, Z of the last gold release, whose tag has no stage suffix."""
+    tags = subprocess.run(  # nosec B607
+        ["git", "tag", "--list", "v*"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    versions = re.findall(r"^v(\d+)\.(\d+)\.(\d+)\.\d{6}$", tags, re.MULTILINE)
+    if not versions:
+        raise ValueError("No release tag found, fetch the tags first")
+    return max(tuple(map(int, version)) for version in versions)
+
+
+def bump_version(
+    root: Path,
+    release_date: date,
+    part: str = "minor",
+    released: tuple[int, ...] = (0, 0, 0),
+) -> str:
     """Validate all declarations before raising the minor or patch number and the date."""
     init_path = root / "__init__.py"
     manifest_path = root / "blender_manifest.toml"
@@ -54,7 +79,7 @@ def bump_version(root: Path, release_date: date, part: str = "minor") -> str:
     if not 2000 <= release_date.year <= 2099:
         raise ValueError("Release date must be in 2000-2099 for the YYMMDD format")
 
-    major, minor, patch, _ = bl_info_parts
+    major, minor, patch = max(bl_info_parts[:3], released)
     date_stamp = release_date.strftime("%y%m%d")
     minor, patch = (minor, patch + 1) if part == "patch" else (minor + 1, 0)
     new_version = f"{major}.{minor}.{patch}.{date_stamp}"
@@ -84,8 +109,9 @@ def main() -> None:
     parser.add_argument("--part", choices=("minor", "patch"), default="minor")
     args = parser.parse_args()
     try:
-        version = bump_version(args.root, datetime.now(timezone.utc).date(), args.part)
-    except (OSError, ValueError) as error:
+        today = datetime.now(timezone.utc).date()
+        version = bump_version(args.root, today, args.part, last_release(args.root))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(version)
 
