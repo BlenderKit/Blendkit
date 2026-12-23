@@ -10,7 +10,7 @@ from unittest import mock
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
 
-from . import addon_updater, global_vars
+from . import addon_updater, addon_updater_ops, global_vars
 
 
 class UpdaterStateTests(unittest.TestCase):
@@ -144,3 +144,11 @@ class UpdaterChecksumTests(unittest.TestCase):
         self.updater._update_link = LINK
         self.updater.save_updater_json()
         self.assertEqual(self.updater.json["version_text"]["sha256"], self.sha256)
+
+
+class UpdaterRepositoryTests(unittest.TestCase):
+    def test_releases_are_read_from_the_current_repository_name(self):
+        self.assertEqual(
+            addon_updater_ops.updater.form_repo_url(),
+            "https://api.github.com/repos/BlenderKit/Blendkit",
+        )
