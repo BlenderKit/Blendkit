@@ -58,6 +58,36 @@ class TestWritePreferencesToJSON(unittest.TestCase):
                 data = json.load(f)
         self.assertEqual(data, {"api_key": "abc", "thumb_size": 128})
 
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_file_is_readable_by_user_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "preferences.json")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.chmod(target, 0o644)
+            with (
+                mock.patch.object(pp.paths, "ensure_config_dir_exists"),
+                mock.patch.object(pp, "get_preferences_path", return_value=target),
+            ):
+                pp.write_preferences_to_JSON({"api_key": "abc"})
+            mode = os.stat(target).st_mode & 0o777
+            with open(target, encoding="utf-8") as f:
+                data = json.load(f)
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(data, {"api_key": "abc"})
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_new_file_is_readable_by_user_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "preferences.json")
+            with (
+                mock.patch.object(pp.paths, "ensure_config_dir_exists"),
+                mock.patch.object(pp, "get_preferences_path", return_value=target),
+            ):
+                pp.write_preferences_to_JSON({"api_key": "abc"})
+            mode = os.stat(target).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
     def test_swallows_write_errors(self):
         # Pointing at a path inside a non-existent directory makes open() fail;
         # the function must log and return without raising.

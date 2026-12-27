@@ -40,7 +40,10 @@ def write_preferences_to_JSON(preferences: dict):
     paths.ensure_config_dir_exists()
     preferences_path = get_preferences_path()
     try:
-        with open(preferences_path, "w", encoding="utf-8") as s:
+        # The file holds the login tokens: readable by the user only.
+        fd = os.open(preferences_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as s:
+            os.chmod(preferences_path, 0o600)
             json.dump(preferences, s, ensure_ascii=False, indent=4)
         bk_logger.info("Saved preferences to %s", preferences_path)
     except Exception as e:

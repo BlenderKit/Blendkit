@@ -494,8 +494,9 @@ def set_hq_eevee_settings(scene: Any) -> None:
 if __name__ == "__main__":
     try:
         # args order must match the order in blenderkit/autothumb.py:get_thumbnailer_args()!
-        BLENDKIT_EXPORT_DATA = sys.argv[-3]
-        BLENDKIT_EXPORT_API_KEY = sys.argv[-2]
+        BLENDKIT_EXPORT_DATA = sys.argv[-2]
+        # name must match THUMBNAILER_API_KEY_ENV in blenderkit/autothumb.py
+        BLENDKIT_EXPORT_API_KEY = os.environ.pop("BLENDKIT_THUMBNAILER_API_KEY", "")
         patch_imports(sys.argv[-1])
         bpy.ops.preferences.addon_enable(module=sys.argv[-1])
 

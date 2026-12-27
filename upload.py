@@ -360,7 +360,6 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     upload_data - asset_data generated from the ui properties
 
     """
-    user_preferences = bpy.context.preferences.addons[__package__].preferences
     export_data: dict[str, Any] = {
         # "type": asset_type,
     }
@@ -719,7 +718,6 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     upload_data["license"] = props.license
     upload_data["isFree"] = props.is_free == "FREE"
     upload_data["isPrivate"] = props.is_private == "PRIVATE"
-    upload_data["token"] = user_preferences.api_key
 
     # author name (server fills in the real author from the API key, but the
     # background packing process needs it to write asset_data.author into the

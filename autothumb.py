@@ -40,6 +40,10 @@ from . import bg_blender, paths, search, tasks_queue, upload, utils
 
 bk_logger = logging.getLogger(__name__)
 BLENDKIT_EXPORT_DATA_FILE = "data.json"
+# Read (and removed) by autothumb_model_bg.py and autothumb_material_bg.py.
+# The key goes through the environment, not the command line, so other
+# programs listing processes do not see it.
+THUMBNAILER_API_KEY_ENV = "BLENDKIT_THUMBNAILER_API_KEY"
 
 thumbnail_resolutions = (
     ("256", "256", ""),
@@ -371,7 +375,7 @@ def update_upload_brush_preview(self, context):
         check_thumbnail(props, imgpath)
 
 
-def get_thumbnailer_args(script_name, thumbnailer_filepath, datafile, api_key):
+def get_thumbnailer_args(script_name, thumbnailer_filepath, datafile):
     """Get the arguments to start Blender in background to render model or material thumbnails.
     Watch out: the ending arguments must match order of those in: autothumb_model_bg.py and autothumb_material_bg.py.
     """
@@ -389,10 +393,29 @@ def get_thumbnailer_args(script_name, thumbnailer_filepath, datafile, api_key):
         script_path,
         "--",
         datafile,
-        api_key,
         __package__,  # Legacy has it as "blendkit", extensions have it like bl_ext.user_default.blendkit or anything else
     ]
     return args
+
+
+def get_thumbnailer_env(user_preferences):
+    """Get the environment for the background Blender rendering thumbnails."""
+    blender_user_scripts_dir = (
+        Path(__file__).resolve().parents[2]
+    )  # scripts/addons/blenderkit/autothumb.py
+
+    env = {"BLENDER_USER_SCRIPTS": str(blender_user_scripts_dir)}
+    env.update(os.environ)
+
+    # both must be enabled
+    if (
+        user_preferences.experimental_features
+        and user_preferences.ignore_env_for_thumbnails
+    ):
+        env = dict(os.environ)
+
+    env[THUMBNAILER_API_KEY_ENV] = user_preferences.api_key
+    return env
 
 
 def start_model_thumbnailer(
@@ -442,23 +465,10 @@ def start_model_thumbnailer(
         SCRIPT_NAME,
         paths.get_thumbnailer_filepath(),
         datafile,
-        user_preferences.api_key,
     )
     bk_logger.debug("%s", args)
 
-    blender_user_scripts_dir = (
-        Path(__file__).resolve().parents[2]
-    )  # scripts/addons/blenderkit/autothumb.py
-
-    env = {"BLENDER_USER_SCRIPTS": str(blender_user_scripts_dir)}
-    env.update(os.environ)
-
-    # both must be enabled
-    if (
-        user_preferences.experimental_features
-        and user_preferences.ignore_env_for_thumbnails
-    ):
-        env = None
+    env = get_thumbnailer_env(user_preferences)
 
     proc = subprocess.Popen(
         args,
@@ -518,20 +528,8 @@ def start_material_thumbnailer(
         SCRIPT_NAME,
         paths.get_material_thumbnailer_filepath(),
         datafile,
-        user_preferences.api_key,
     )
-    blender_user_scripts_dir = (
-        Path(__file__).resolve().parents[2]
-    )  # scripts/addons/blenderkit/autothumb.py
-
-    env = {"BLENDER_USER_SCRIPTS": str(blender_user_scripts_dir)}
-    env.update(os.environ)
-
-    if (
-        user_preferences.experimental_features
-        and user_preferences.ignore_env_for_thumbnails
-    ):
-        env = None
+    env = get_thumbnailer_env(user_preferences)
 
     proc = subprocess.Popen(
         args,
