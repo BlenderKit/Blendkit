@@ -50,6 +50,7 @@ from . import (
     reports,
     search,
     ui_panels,
+    upload_bg,
     utils,
 )
 from .asset_bar import asset_bar_op
@@ -1392,6 +1393,12 @@ def prepare_asset_data(self, context, asset_type, reupload, upload_set):
     export_data["source_filepath"] = os.path.join(
         export_data["temp_dir"], "export_blenderkit" + ext
     )
+    with open(
+        os.path.join(export_data["temp_dir"], upload_bg.PROJECT_DIR_FILE),
+        "w",
+        encoding="utf-8",
+    ) as f:
+        f.write(os.path.dirname(bpy.data.filepath))
     if asset_type != "HDR":
         # if this isn't here, blender crashes.
         if bpy.app.version >= (3, 0, 0):

@@ -18,6 +18,7 @@
 
 import json
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -72,10 +73,56 @@ def enforce_single_asset_mark(keep):
                 print(f"Could not clear stray asset mark on scene {scene!r}: {e}")
 
 
+# Name of the file in the upload temp dir that holds the folder of the uploaded
+# .blend. Only files inside that folder are packed into the asset zip.
+PROJECT_DIR_FILE = "project_dir.txt"
+
+# Subfolders and file types Blender writes into a fluid domain cache directory.
+_FLUID_CACHE_SUBDIRS = ("config", "data", "noise", "mesh", "particles", "guiding")
+_FLUID_CACHE_EXTENSIONS = (".uni", ".vdb", ".raw", ".obj", ".bobj.gz")
+
+
 # Map dependencies into a single subdirectory inside the zip and rewrite paths to relative
 def _zip_arc_for(p: str, deps_dirs: set[str]) -> str:
     base = os.path.basename(p)
     return os.path.join("caches", base)
+
+
+def _path_within(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:  # different drives on Windows
+        return False
+
+
+def _in_project(path: str, project_dir: str) -> bool:
+    """True if *path*, with symlinks resolved, lies inside *project_dir*."""
+    if not project_dir:
+        return False
+    return _path_within(os.path.realpath(path), os.path.realpath(project_dir))
+
+
+def _sequence_files(fp: str) -> list[str]:
+    """Files of the image/volume sequence *fp* belongs to.
+
+    Same folder, same name and extension, only the frame number differs.
+    """
+    d, name = os.path.split(fp)
+    stem, ext = os.path.splitext(name)
+    head = stem.rstrip("0123456789")
+    if head == stem or not os.path.isdir(d):
+        return [fp] if os.path.isfile(fp) else []
+    pattern = re.compile(re.escape(head) + "[0-9]+" + re.escape(ext))
+    return [os.path.join(d, fn) for fn in os.listdir(d) if pattern.fullmatch(fn)]
+
+
+def _cache_dir_files(d: str, extensions: tuple[str, ...]) -> list[str]:
+    return [
+        os.path.join(r, fn)
+        for r, _, fs in os.walk(d)
+        for fn in fs
+        if fn.endswith(extensions)
+    ]
 
 
 def _arc_for_path(p: str, deps_dirs: set[str]) -> str:
@@ -83,7 +130,7 @@ def _arc_for_path(p: str, deps_dirs: set[str]) -> str:
     best_root = ""
     for d in deps_dirs:
         dn = os.path.normpath(d)
-        if pn.startswith(dn) and len(dn) > len(best_root):
+        if _path_within(pn, dn) and len(dn) > len(best_root):
             best_root = dn
     if best_root:
         rel = os.path.relpath(pn, best_root)
@@ -91,36 +138,58 @@ def _arc_for_path(p: str, deps_dirs: set[str]) -> str:
     return os.path.join("caches", os.path.basename(pn))
 
 
-def get_deps_files_and_dirs():
-    """Get all dependencies files and directories."""
+def _abspath(p: str) -> str:
+    fp = bpy.path.abspath(p)
+    return os.path.normpath(fp) if fp else ""
+
+
+def get_deps_files_and_dirs(project_dir: str):
+    """Get all dependency files to pack and the directories used to name them in the zip.
+
+    Only files inside *project_dir* (the folder of the uploaded .blend) are packed.
+    """
     deps_files: set[str] = set()
     deps_dirs: set[str] = set()
+    skipped: set[str] = set()
+
+    def add(paths, root=""):
+        if root and not _in_project(root, project_dir):
+            skipped.add(root)
+            return
+        for p in paths:
+            if not os.path.isfile(p):
+                continue
+            if _in_project(p, project_dir):
+                deps_files.add(p)
+            else:
+                skipped.add(p)
+        if root:
+            deps_dirs.add(root)
 
     # Alembic/USD and similar cache files
     for cf in bpy.data.cache_files:  # type: ignore[attr-defined]
-        fp = bpy.path.abspath(cf.filepath)
-        if fp and os.path.isfile(fp):
-            deps_files.add(fp)
+        fp = _abspath(cf.filepath)
+        if fp:
+            add([fp])
 
-    # Volumes (OpenVDB). Include file; for sequences include containing directory
+    # Volumes (OpenVDB). Include file; for sequences include the other frames
     for v in getattr(bpy.data, "volumes", []):
-        fp = bpy.path.abspath(getattr(v, "filepath", ""))
+        fp = _abspath(getattr(v, "filepath", ""))
         if not fp:
             continue
         if os.path.isdir(fp):
-            deps_dirs.add(fp)
+            add(_cache_dir_files(fp, (".vdb",)), fp)
         elif os.path.isfile(fp):
-            # Heuristic: sequence often resides in the directory of the file
             if getattr(v, "is_sequence", False):
-                deps_dirs.add(os.path.dirname(fp))
+                add(_sequence_files(fp), os.path.dirname(fp))
             else:
-                deps_files.add(fp)
+                add([fp])
 
     # Movie clips
     for clip in bpy.data.movieclips:  # type: ignore[attr-defined]
-        fp = bpy.path.abspath(clip.filepath)
-        if fp and os.path.isfile(fp):
-            deps_files.add(fp)
+        fp = _abspath(clip.filepath)
+        if fp:
+            add([fp])
 
     # Movie/sequence image textures (e.g. mp4 plugged into an Image Texture node).
     # pack_all() does not pack images with source in {'MOVIE', 'SEQUENCE'}, so we
@@ -129,16 +198,15 @@ def get_deps_files_and_dirs():
         src = getattr(img, "source", "")
         if src not in ("MOVIE", "SEQUENCE"):
             continue
-        fp = bpy.path.abspath(img.filepath)
+        fp = _abspath(img.filepath)
         if not fp:
             continue
         if src == "MOVIE":
-            if os.path.isfile(fp):
-                deps_files.add(fp)
-        else:  # SEQUENCE: bundle the containing directory
+            add([fp])
+        else:  # SEQUENCE: bundle the frames of the sequence
             d = os.path.dirname(fp)
             if d and os.path.isdir(d):
-                deps_dirs.add(d)
+                add(_sequence_files(fp), d)
 
     # Fluid domain caches (directories)
     for ob in bpy.data.objects:
@@ -151,28 +219,40 @@ def get_deps_files_and_dirs():
                 if domain is not None:
                     cache_dir = getattr(domain, "cache_directory", "")
                     if cache_dir:
-                        cdir = bpy.path.abspath(cache_dir)
+                        cdir = _abspath(cache_dir)
                         if os.path.isdir(cdir):
-                            deps_dirs.add(cdir)
+                            files = []
+                            for sub in _FLUID_CACHE_SUBDIRS:
+                                files += _cache_dir_files(
+                                    os.path.join(cdir, sub), _FLUID_CACHE_EXTENSIONS
+                                )
+                            add(files, cdir)
+
+    if skipped:
+        print(
+            f"Not packed, outside the folder of the .blend file ({len(skipped)}): "
+            + ", ".join(sorted(skipped))
+        )
 
     # Rewrite datablock paths to relative locations
     for cf in bpy.data.cache_files:  # type: ignore[attr-defined]
-        fp = bpy.path.abspath(cf.filepath)
-        if fp and os.path.isfile(fp):
+        fp = _abspath(cf.filepath)
+        if fp in deps_files:
             cf.filepath = "//" + _arc_for_path(fp, deps_dirs).replace(os.sep, "/")
 
     for v in getattr(bpy.data, "volumes", []):
-        fp = bpy.path.abspath(getattr(v, "filepath", ""))
-        if fp:
-            if os.path.isdir(fp):
-                target = os.path.join("caches", os.path.basename(fp))
-            else:
-                target = _arc_for_path(fp, deps_dirs)
-            v.filepath = "//" + target.replace(os.sep, "/")
+        fp = _abspath(getattr(v, "filepath", ""))
+        if fp in deps_dirs:
+            target = os.path.join("caches", os.path.basename(fp))
+        elif fp in deps_files:
+            target = _arc_for_path(fp, deps_dirs)
+        else:
+            continue
+        v.filepath = "//" + target.replace(os.sep, "/")
 
     for clip in bpy.data.movieclips:  # type: ignore[attr-defined]
-        fp = bpy.path.abspath(clip.filepath)
-        if fp and os.path.isfile(fp):
+        fp = _abspath(clip.filepath)
+        if fp in deps_files:
             clip.filepath = "//" + _arc_for_path(fp, deps_dirs).replace(os.sep, "/")
 
     # Rewrite movie/sequence image filepaths to point at the bundled copy.
@@ -180,11 +260,11 @@ def get_deps_files_and_dirs():
         src = getattr(img, "source", "")
         if src not in ("MOVIE", "SEQUENCE"):
             continue
-        fp = bpy.path.abspath(img.filepath)
+        fp = _abspath(img.filepath)
         if not fp:
             continue
         if src == "MOVIE":
-            if os.path.isfile(fp):
+            if fp in deps_files:
                 new_path = "//" + _arc_for_path(fp, deps_dirs).replace(os.sep, "/")
                 img.filepath = new_path
                 try:
@@ -193,7 +273,7 @@ def get_deps_files_and_dirs():
                     pass
         else:  # SEQUENCE
             d = os.path.dirname(fp)
-            if d and os.path.isdir(d):
+            if d in deps_dirs:
                 target = os.path.join(
                     "caches", os.path.basename(d), os.path.basename(fp)
                 )
@@ -213,7 +293,7 @@ def get_deps_files_and_dirs():
                 domain = getattr(mod, "domain_settings", None)
                 if domain is not None:
                     cache_dir = getattr(domain, "cache_directory", "")
-                    if cache_dir:
+                    if cache_dir and _abspath(cache_dir) in deps_dirs:
                         domain.cache_directory = "//" + _zip_arc_for(
                             cache_dir, deps_dirs
                         ).replace(os.sep, "/")
@@ -583,10 +663,15 @@ if __name__ == "__main__":
 
         # Build a single zip containing the .blend and only dependencies referenced by the file
         try:
-            deps_files, deps_dirs = get_deps_files_and_dirs()
+            with open(
+                os.path.join(export_data["temp_dir"], PROJECT_DIR_FILE),
+                encoding="utf-8",
+            ) as f:
+                project_dir = f.read()
+            deps_files, deps_dirs = get_deps_files_and_dirs(project_dir)
 
             # skip next steps if there are no dependencies
-            if not deps_files and not deps_dirs:
+            if not deps_files:
                 print("No dependencies found, skipping zip creation")
                 sys.exit(0)
 
@@ -605,17 +690,7 @@ if __name__ == "__main__":
                 zf.write(fpath, os.path.basename(fpath))
                 # Add files
                 for fp in sorted(deps_files):
-                    if os.path.isfile(fp):
-                        arc = _arc_for_path(fp, deps_dirs)
-                        zf.write(fp, arc)
-                # Add directories recursively
-                for d in sorted(deps_dirs):
-                    if os.path.isdir(d):
-                        for r, _, fs in os.walk(d):
-                            for fn in fs:
-                                sp = os.path.join(r, fn)
-                                arc = _arc_for_path(sp, deps_dirs)
-                                zf.write(sp, arc)
+                    zf.write(fp, _arc_for_path(fp, deps_dirs))
         except Exception as e:
             print(f"Exception {type(e)} during building asset zip: {e}")
     except Exception as e:
