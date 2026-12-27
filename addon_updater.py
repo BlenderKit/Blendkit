@@ -51,6 +51,8 @@ from . import global_vars, tasks_queue
 
 bk_logger = logging.getLogger(__name__)
 
+CACHED_UPDATE_MAX_AGE = timedelta(days=1)
+
 if TYPE_CHECKING:
 
     class _UpdateCallback(Protocol):
@@ -1329,8 +1331,12 @@ class SingletonUpdater:
             and self._json["version_text"] != dict()
             and self._json["update_ready"]
         )
+        # A newer release can replace the cached one; re-check it daily.
+        stale = self._check_interval_enabled and self.checked_before(
+            CACHED_UPDATE_MAX_AGE
+        )
 
-        if is_ready:
+        if is_ready and not stale:
             self._update_ready = True
             self._update_link = self._json["version_text"]["link"]
             self._update_version = str(self._json["version_text"]["version"])
@@ -1351,7 +1357,8 @@ class SingletonUpdater:
             bk_logger.info(
                 "%s updater: Running background check for update", self.addon
             )
-            self.start_async_check_update(False, callback)
+            # A stale cached update is re-checked before its interval ends.
+            self.start_async_check_update(is_ready, callback)
 
     def check_for_update_now(self, callback=None):
         self._error = None
@@ -1593,6 +1600,14 @@ class SingletonUpdater:
 
         # return something meaningful, 0 means it worked
         return 0
+
+    def checked_before(self, age):
+        """True when the last online check is older than age, or unknown."""
+        last_check = self._json.get("last_check")
+        if not last_check:
+            return True
+        checked = datetime.strptime(last_check, "%Y-%m-%d %H:%M:%S.%f")
+        return datetime.now() - checked > age
 
     def past_interval_timestamp(self):
         if self._prereleases_enabled:
