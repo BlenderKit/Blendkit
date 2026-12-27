@@ -28,12 +28,18 @@ from bpy.props import EnumProperty
 from . import reports, utils
 
 
-def _safe_eval_target(eval_path: str, name: str):
-    """Try resolving eval_path; fallback to bpy.data.objects by name; return None if missing."""
-    try:
-        return eval(eval_path)
-    except Exception:
-        return bpy.data.objects.get(name) if name else None
+def get_datablock(collection: str, name: str):
+    """Return bpy.data.<collection>[name], or None when it no longer exists."""
+    return getattr(bpy.data, collection).get(name)
+
+
+def _set_target_prop(tcom: "ThreadCom", attr: str, value) -> None:
+    """Write attr on the job's datablock; skip silently when it is gone (deleted, renamed)."""
+    target = get_datablock(tcom.datablock_collection, tcom.datablock_name)
+    if target is None:
+        bk_logger.debug("Skipping state update; target missing for %s", tcom.name)
+        return
+    setattr(target.blenderkit, attr, value)
 
 
 bk_logger = logging.getLogger(__name__)
@@ -45,9 +51,10 @@ class ThreadCom:  # object passed to threads to read background process stdout i
 
     def __init__(
         self,
-        eval_path_computing,
-        eval_path_state,
-        eval_path,
+        datablock_collection,
+        datablock_name,
+        computing_attr,
+        state_attr,
         process_type,
         proc,
         location=None,
@@ -55,9 +62,11 @@ class ThreadCom:  # object passed to threads to read background process stdout i
     ):
         # self.obname=ob.name
         self.name = name
-        self.eval_path_computing = eval_path_computing  # property that gets written to.
-        self.eval_path_state = eval_path_state  # property that gets written to.
-        self.eval_path = eval_path  # property that gets written to.
+        # the job's datablock is bpy.data.<datablock_collection>[datablock_name]
+        self.datablock_collection = datablock_collection
+        self.datablock_name = datablock_name
+        self.computing_attr = computing_attr  # property that gets written to.
+        self.state_attr = state_attr  # property that gets written to.
         self.process_type = process_type
         self.outtext = ""
         self.proc = proc
@@ -153,16 +162,11 @@ def bg_update():
 
     for p in remove_processes:
         bk_logger.info(str(p[1].outtext))
-        estring = p[1].eval_path_computing + " = False"
-        target = _safe_eval_target(p[1].eval_path, p[1].name)
-        if target is not None:
-            try:
-                exec(estring)
-            except Exception as e:
-                bk_logger.exception(
-                    "Exception executing eval_path_computing.", exc_info=False
-                )
-                bk_logger.error(f"Error details: {e}")
+        try:
+            _set_target_prop(p[1], p[1].computing_attr, False)
+        except Exception as e:
+            bk_logger.exception("Exception setting computing_attr.", exc_info=False)
+            bk_logger.error(f"Error details: {e}")
         bg_processes.remove(p)
 
     # Parse process output
@@ -173,40 +177,34 @@ def bg_update():
         if not readthread.is_alive():
             readthread.join()
             # readthread.
-            estring = None
+            update = None
             if tcom.error:
-                estring = tcom.eval_path_computing + " = False"
+                update = (tcom.computing_attr, False)
             tcom.lasttext = tcom.outtext
             if tcom.outtext != "":
                 tcom.outtext = ""
-                text = tcom.lasttext.replace("'", "")  # noqa: F841 needed in exec()
-                estring = tcom.eval_path_state + " = text"
+                text = tcom.lasttext.replace("'", "")
+                update = (tcom.state_attr, text)
 
             if "finished successfully" in tcom.lasttext:
                 bk_logger.info(str(tcom.lasttext))
                 bg_processes.remove(p)
-                estring = tcom.eval_path_computing + " = False"
+                update = (tcom.computing_attr, False)
             else:
                 readthread = threading.Thread(
                     target=threadread, args=([tcom]), daemon=True
                 )
                 readthread.start()
                 p[0] = readthread
-            if estring:
-                target = _safe_eval_target(tcom.eval_path, tcom.name)
-                if target is not None:
-                    try:
-                        exec(estring)
-                    except Exception as e:
-                        bk_logger.exception(
-                            "Exception while reading from background process.",
-                            exc_info=False,
-                        )
-                        bk_logger.error(f"Error details: {e}")
-                else:
-                    bk_logger.debug(
-                        "Skipping state update; target missing for %s", tcom.name
+            if update:
+                try:
+                    _set_target_prop(tcom, *update)
+                except Exception as e:
+                    bk_logger.exception(
+                        "Exception while reading from background process.",
+                        exc_info=False,
                     )
+                    bk_logger.error(f"Error details: {e}")
 
     # if len(bg_processes) == 0:
     #     bpy.app.timers.unregister(bg_update)
@@ -275,7 +273,7 @@ class KillBgProcess(bpy.types.Operator):
             tcom = p[1]
             # print(tcom.process_type, self.process_type)
             if tcom.process_type == self.process_type:
-                source = _safe_eval_target(tcom.eval_path, tcom.name)
+                source = get_datablock(tcom.datablock_collection, tcom.datablock_name)
                 kill = False
                 # TODO HDR - add killing of process
                 if source is not None:
@@ -313,8 +311,7 @@ class KillBgProcess(bpy.types.Operator):
                         if source.name == bpy.context.active_object.name:
                             kill = True
                 if kill:
-                    estring = tcom.eval_path_computing + " = False"
-                    exec(estring)
+                    setattr(source.blenderkit, tcom.computing_attr, False)
                     processes.remove(p)
                     tcom.proc.kill()
 
@@ -324,18 +321,20 @@ class KillBgProcess(bpy.types.Operator):
 def add_bg_process(
     location=None,
     name=None,
-    eval_path_computing="",
-    eval_path_state="",
-    eval_path="",
+    datablock_collection="",
+    datablock_name="",
+    computing_attr="",
+    state_attr="",
     process_type="",
     process=None,
 ):
     """adds process for monitoring"""
     global bg_processes
     tcom = ThreadCom(
-        eval_path_computing,
-        eval_path_state,
-        eval_path,
+        datablock_collection,
+        datablock_name,
+        computing_attr,
+        state_attr,
         process_type,
         process,
         location,

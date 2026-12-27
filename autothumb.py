@@ -468,16 +468,13 @@ def start_model_thumbnailer(
         env=env,
     )
     bk_logger.info("Started Blender executing %s on file %s", SCRIPT_NAME, datafile)
-    eval_path_base = f"bpy.data.objects['{json_args['asset_name']}']"
-    eval_path = eval_path_base
-    eval_path_computing = f"{eval_path_base}.blenderkit.{computing_attr}"
-    eval_path_state = f"{eval_path_base}.blenderkit.{state_attr}"
     name = f"{json_args['asset_name']} thumbnailer"
     bg_blender.add_bg_process(
         name=name,
-        eval_path_computing=eval_path_computing,
-        eval_path_state=eval_path_state,
-        eval_path=eval_path,
+        datablock_collection="objects",
+        datablock_name=json_args["asset_name"],
+        computing_attr=computing_attr,
+        state_attr=state_attr,
         process_type="THUMBNAILER",
         process=proc,
     )
@@ -545,15 +542,13 @@ def start_material_thumbnailer(
     )
     bk_logger.info("Started Blender executing %s on file %s", SCRIPT_NAME, datafile)
 
-    eval_path_computing = f"bpy.data.materials['{json_args['asset_name']}'].blenderkit.is_generating_thumbnail"
-    eval_path_state = f"bpy.data.materials['{json_args['asset_name']}'].blenderkit.thumbnail_generating_state"
-    eval_path = f"bpy.data.materials['{json_args['asset_name']}']"
     name = f"{json_args['asset_name']} thumbnailer"
     bg_blender.add_bg_process(
         name=name,
-        eval_path_computing=eval_path_computing,
-        eval_path_state=eval_path_state,
-        eval_path=eval_path,
+        datablock_collection="materials",
+        datablock_name=json_args["asset_name"],
+        computing_attr="is_generating_thumbnail",
+        state_attr="thumbnail_generating_state",
         process_type="THUMBNAILER",
         process=proc,
     )
@@ -761,7 +756,7 @@ class GenerateThumbnailOperator(bpy.types.Operator):
             "asset_name": asset.name,
             "filepath": filepath,
             "tempdir": tempdir,
-            "models": str(obnames),
+            "models": obnames,
         }
 
         # Render every entry of the render queue, or the current settings once

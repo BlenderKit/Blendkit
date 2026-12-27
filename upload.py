@@ -39,6 +39,7 @@ from bpy.types import Operator
 from . import (
     asset_inspector,
     autothumb,
+    bg_blender,
     categories,
     client_lib,
     client_tasks,
@@ -350,9 +351,8 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     Returns
     -------
     export_data- all extra data that the process needs to upload and communicate with UI from a thread.
-        - eval_path_computing - string path to UI prop that denotes if upload is still running
-        - eval_path_state - string path to UI prop that delivers messages about upload to ui
-        - eval_path - path to object holding upload data to be able to access it with various further commands
+        - eval_path - "bpy.data.<collection>['<name>']" of the datablock holding upload data, read back
+          by get_upload_target() (key name and format kept: the Client passes only known keys back)
         - models - in case of model upload, list of objects
         - thumbnail_path - path to thumbnail file
 
@@ -389,13 +389,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         if utils.experimental_enabled() and props.wire_thumbnail:
             export_data["wire_thumbnail_path"] = bpy.path.abspath(props.wire_thumbnail)
 
-        eval_path_computing = (
-            "bpy.data.objects['%s'].blenderkit.uploading" % mainmodel.name
-        )
-        eval_path_state = (
-            "bpy.data.objects['%s'].blenderkit.upload_state" % mainmodel.name
-        )
-        eval_path = "bpy.data.objects['%s']" % mainmodel.name
+        datablock_collection, datablock_name = "objects", mainmodel.name
 
         upload_data = {
             "assetType": asset_type.lower(),
@@ -474,8 +468,8 @@ def get_upload_data(caller=None, context=None, asset_type=None):
             "design_variant",
         ]
         for p in optional_params:
-            if eval("props.%s" % p) != "":
-                upload_params[sub_to_camel(p)] = eval("props.%s" % p)
+            if getattr(props, p) != "":
+                upload_params[sub_to_camel(p)] = getattr(props, p)
 
         if props.use_design_year:
             upload_params["designYear"] = props.design_year
@@ -492,9 +486,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         export_data["scene"] = s.name
         export_data["thumbnail_path"] = bpy.path.abspath(props.thumbnail)
 
-        eval_path_computing = "bpy.data.scenes['%s'].blenderkit.uploading" % s.name
-        eval_path_state = "bpy.data.scenes['%s'].blenderkit.upload_state" % s.name
-        eval_path = "bpy.data.scenes['%s']" % s.name
+        datablock_collection, datablock_name = "scenes", s.name
 
         engines = [props.engine.lower()]
         if props.engine1 != "NONE":
@@ -557,9 +549,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         # mat analytics happen here, since they don't take up any time...
         asset_inspector.check_material(props, mat)
 
-        eval_path_computing = "bpy.data.materials['%s'].blenderkit.uploading" % mat.name
-        eval_path_state = "bpy.data.materials['%s'].blenderkit.upload_state" % mat.name
-        eval_path = "bpy.data.materials['%s']" % mat.name
+        datablock_collection, datablock_name = "materials", mat.name
 
         engine = props.engine
         if engine == "OTHER":
@@ -603,9 +593,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         export_data["brush"] = str(brush.name)
         export_data["thumbnail_path"] = bpy.path.abspath(props.thumbnail)
 
-        eval_path_computing = "bpy.data.brushes['%s'].blenderkit.uploading" % brush.name
-        eval_path_state = "bpy.data.brushes['%s'].blenderkit.upload_state" % brush.name
-        eval_path = "bpy.data.brushes['%s']" % brush.name
+        datablock_collection, datablock_name = "brushes", brush.name
 
         # mat analytics happen here, since they don't take up any time...
 
@@ -645,9 +633,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         export_data["hdr_filepath"] = str(bpy.path.abspath(image.filepath))
         # export_data["thumbnail_path"] = bpy.path.abspath(brush.icon_filepath)
 
-        eval_path_computing = "bpy.data.images['%s'].blenderkit.uploading" % image.name
-        eval_path_state = "bpy.data.images['%s'].blenderkit.upload_state" % image.name
-        eval_path = "bpy.data.images['%s']" % image.name
+        datablock_collection, datablock_name = "images", image.name
 
         # mat analytics happen here, since they don't take up any time...
 
@@ -691,13 +677,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
 
         export_data["nodegroup"] = str(asset.name)
         export_data["thumbnail_path"] = bpy.path.abspath(props.thumbnail)
-        eval_path_computing = (
-            f"bpy.data.node_groups['{asset.name}'].blenderkit.uploading"
-        )
-        eval_path_state = (
-            f"bpy.data.node_groups['{asset.name}'].blenderkit.upload_state"
-        )
-        eval_path = f"bpy.data.node_groups['{asset.name}']"
+        datablock_collection, datablock_name = "node_groups", asset.name
 
         # mat analytics happen here, since they don't take up any time...
 
@@ -753,9 +733,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     # if props.asset_base_id != '':
     export_data["assetBaseId"] = props.asset_base_id
     export_data["id"] = props.id
-    export_data["eval_path_computing"] = eval_path_computing
-    export_data["eval_path_state"] = eval_path_state
-    export_data["eval_path"] = eval_path
+    export_data["eval_path"] = f"bpy.data.{datablock_collection}['{datablock_name}']"
     bk_logger.info("export_data:" + str(export_data))
 
     return export_data, upload_data
@@ -1925,8 +1903,28 @@ class AssetVerificationStatusChange(Operator):
         return {"RUNNING_MODAL"}
 
 
+_UPLOAD_TARGET_PATH = re.compile(
+    r"bpy\.data\.(objects|scenes|materials|brushes|images|node_groups)\['(.*)'\]",
+    re.DOTALL,
+)
+
+
+def get_upload_target(export_data: dict):
+    """Return the blenderkit props of the uploaded datablock, or None when it no longer exists."""
+    match = _UPLOAD_TARGET_PATH.fullmatch(export_data["eval_path"])
+    if match is None:
+        bk_logger.warning("Unknown upload target %r", export_data["eval_path"])
+        return None
+    datablock = bg_blender.get_datablock(match.group(1), match.group(2))
+    if datablock is None:
+        return None
+    return datablock.blenderkit
+
+
 def handle_asset_upload(task: client_tasks.Task):
-    asset = eval(f"{task.data['export_data']['eval_path']}.blenderkit")
+    asset = get_upload_target(task.data["export_data"])
+    if asset is None:
+        return
     asset.upload_state = task.message
     if task.status == "error":
         asset.uploading = False
@@ -1975,7 +1973,9 @@ def handle_asset_metadata_upload(task: client_tasks.Task):
     if task.status != "finished":
         return
 
-    asset = eval(f"{task.data['export_data']['eval_path']}.blenderkit")
+    asset = get_upload_target(task.data["export_data"])
+    if asset is None:
+        return
     new_asset_base_id = task.result.get("assetBaseId", "")
     if new_asset_base_id != "":
         asset.asset_base_id = new_asset_base_id

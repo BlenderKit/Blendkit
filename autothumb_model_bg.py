@@ -32,8 +32,7 @@ import bpy
 def get_obnames(BLENDKIT_EXPORT_DATA: str):
     with open(BLENDKIT_EXPORT_DATA, "r", encoding="utf-8") as s:
         data = json.load(s)
-    obnames = eval(data["models"])
-    return obnames
+    return data["models"]
 
 
 def center_objs_for_thumbnail(obs: list[Any]) -> None:
