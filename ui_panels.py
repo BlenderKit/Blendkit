@@ -209,6 +209,7 @@ def draw_upload_common(layout, props, asset_type, context):
                 "invalid",
                 "remaining",
                 "quota",
+                "left out",
             )
         )
         if is_error:
@@ -219,6 +220,7 @@ def draw_upload_common(layout, props, asset_type, context):
                 text=props.upload_state,
                 icon="ERROR",
                 width=context.region.width,
+                max_lines=30,
             )
         else:
             utils.label_multiline(
@@ -3035,7 +3037,7 @@ def draw_asset_context_menu(
     if from_panel and global_vars.BKIT_AUTHORS is not None and author_id is not None:
         author = global_vars.BKIT_AUTHORS.get(author_id)
         if author is not None:
-            op = layout.operator("wm.url_open", text="Open Author's Website")
+            op = layout.operator("wm.blenderkit_url", text="Open Author's Website")
             if author.aboutMeUrl:
                 op.url = author.aboutMeUrl
             else:

@@ -106,3 +106,11 @@ class TestUploadSetWireThumbnail(unittest.TestCase):
                     wire_thumbnail="wire.jpg",
                 )
                 self.assertIn("wire_thumbnail", self._upload_set(asset_type, props))
+
+
+class TestGetUploadData(unittest.TestCase):
+    def test_upload_data_leaves_out_the_api_key(self):
+        # upload_data is sent to the Client and written by Dry Run to data.json;
+        # nothing reads a key from it, the Client sends the key itself.
+        _, upload_data = upload.get_upload_data(asset_type="SCENE")
+        self.assertNotIn("token", upload_data)

@@ -1587,6 +1587,16 @@ def download_write_progress(task_id: str, task: client_tasks.Task) -> None:
                 r["downloaded"] = task.progress
 
 
+def _is_in_download_dirs(file_path: str, download_dirs: list[str]) -> bool:
+    """Tell whether the file is inside one of the directories."""
+    file_path = os.path.normcase(os.path.abspath(file_path))
+    for directory in download_dirs:
+        directory = os.path.normcase(os.path.abspath(directory))
+        if file_path.startswith(os.path.join(directory, "")):
+            return True
+    return False
+
+
 # TODO might get moved to handle all Blendkit stuff, not to slow down.
 def download_post(task: client_tasks.Task) -> None:
     """Check for running and finished downloads.
@@ -1604,6 +1614,14 @@ def download_post(task: client_tasks.Task) -> None:
     if file_paths == []:
         bk_logger.info("library names not found in asset data after download")
 
+    # The files get loaded, installed or deleted, so accept only what was requested.
+    for file_path in file_paths:
+        if not _is_in_download_dirs(file_path, orig_task["download_dirs"]):
+            raise ValueError(f"Unexpected location of the file: {file_path}")
+    at = orig_task["asset_data"]["assetType"]
+    if task.data["asset_data"]["assetType"] != at:
+        raise ValueError("The type of the asset differs from the requested one")
+
     # SUPER IMPORTANT CODE HERE
     # Writing this back into the asset file data means it can be reused in the scene or file.
     rf = paths.get_res_file(task.data["asset_data"], task.data["resolution"])[0]
@@ -1611,7 +1629,6 @@ def download_post(task: client_tasks.Task) -> None:
     rf["url"] = task.result.get("url")
 
     wm = bpy.context.window_manager
-    at = task.data["asset_data"]["assetType"]
 
     # don't do this stuff in edit-mode and other modes, just wait...
     # we don't remove the task before it's actually possible to remove it.

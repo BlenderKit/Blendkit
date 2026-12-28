@@ -51,6 +51,8 @@ REFRESH_RESERVE = 60 * 60 * 24 * 3  # 3 days
 REFRESH_RETRY_BASE = 30
 REFRESH_RETRY_MAX = 15 * 60
 REFRESH_REQUEST_TIMEOUT = 60
+# Mirrors refreshedTokensMessage in bk_client/client/login.go.
+REFRESHED_TOKENS_MESSAGE = "Refreshed tokens obtained"
 active_authenticator = None
 bk_logger = logging.getLogger(__name__)
 _refresh_in_flight = False
@@ -70,9 +72,27 @@ def _login_task_event(login_event: str, refresh_event: str) -> str:
     return login_event if preferences.login_attempt else refresh_event
 
 
+def _is_login_expected(task: client_tasks.Task) -> bool:
+    """Tell whether the tokens in a finished "login" task are for this Blender.
+
+    Blendkit-Client sends the task to all connected programs. Take over a login
+    started here and a refresh of the tokens, also one requested by another Blender,
+    as it replaces the tokens used here. Do not take over logins started elsewhere.
+    """
+    preferences = bpy.context.preferences.addons[__package__].preferences
+    if preferences.login_attempt or _refresh_in_flight:
+        return True
+    return (
+        preferences.api_key_refresh != "" and task.message == REFRESHED_TOKENS_MESSAGE
+    )
+
+
 def handle_login_task(task: client_tasks.Task):
     """Handle login and refresh results delivered as login tasks."""
     if task.status == "finished":
+        if not _is_login_expected(task):
+            bk_logger.info("Ignoring a login which was not started in this Blender.")
+            return
         _reset_refresh_state()
         client_lib.report_event(_login_task_event("login_completed", "token_refreshed"))
         tasks_queue.add_task(

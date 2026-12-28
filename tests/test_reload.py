@@ -44,7 +44,8 @@ class TestReloadOnUpdate(unittest.TestCase):
             for name in sys.modules
             if name.startswith(f"{__package__}.")
             and name.split(".")[len(__package__.split("."))]
-            not in {"tests", "bk_proxor", "lib"}
+            # unpack_asset_bg runs only in a background Blender; here just its test loads it.
+            not in {"tests", "bk_proxor", "lib", "unpack_asset_bg"}
             and not name.endswith("__init__")
             and not isinstance(getattr(sys.modules[name], "__path__", None), list)
         }

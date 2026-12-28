@@ -31,6 +31,7 @@ lost (for example after a restart) are shown as interrupted.
 
 import logging
 import os
+import tempfile
 import uuid
 from typing import Any, Optional
 
@@ -521,6 +522,39 @@ def _candidate_index(props, uid: str) -> int:
 
 def _abspath(filepath: str) -> str:
     return os.path.normpath(bpy.path.abspath(filepath)) if filepath else ""
+
+
+def candidate_files(candidate: "BlenderKitThumbnailCandidate") -> list[str]:
+    """Return the files of a candidate that removing it may delete.
+
+    Only files the thumbnailer wrote count: a render named like
+    candidate_file_stem() next to the saved .blend file, or in its own
+    temporary folder for an unsaved file, and the scene saved beside it.
+
+    Args:
+        candidate: A BlenderKitThumbnailCandidate.
+
+    Returns:
+        The render and "<stem>.blend" paths, or an empty list for any other path.
+    """
+    image = _abspath(candidate.filepath)
+    if not image or not candidate.uid:
+        return []
+    folder = os.path.normcase(os.path.dirname(image))
+    blend_folder = os.path.dirname(bpy.data.filepath)
+    temp_root = os.path.normcase(os.path.normpath(tempfile.gettempdir()))
+    in_own_folder = os.path.dirname(folder) == temp_root or (
+        bool(blend_folder)
+        and folder == os.path.normcase(os.path.normpath(blend_folder))
+    )
+    stem, ext = os.path.splitext(os.path.basename(image))
+    own_name = ext.lower() in {".jpg", ".png"} and stem.endswith(
+        candidate_file_stem("", candidate.uid, candidate.kind)
+    )
+    if not (in_own_folder and own_name):
+        return []
+    # The thumbnailer also saves its scene next to the image as "<stem>.blend".
+    return [image, os.path.splitext(image)[0] + ".blend"]
 
 
 def is_active_thumbnail(props: Any, candidate: "BlenderKitThumbnailCandidate") -> bool:
@@ -1068,10 +1102,8 @@ class BLENDERKIT_OT_remove_thumbnail_candidate(bpy.types.Operator):
         was_active = is_active_thumbnail(props, candidate)
         kind = candidate.kind
         slot = slot_attr(candidate)
-        jpg = _abspath(candidate.filepath)
-        # The thumbnailer also saves its scene next to the image as "<stem>.blend".
-        for path in (jpg, os.path.splitext(jpg)[0] + ".blend"):
-            if path and os.path.isfile(path):
+        for path in candidate_files(candidate):
+            if os.path.isfile(path):
                 try:
                     os.remove(path)
                 except OSError as e:

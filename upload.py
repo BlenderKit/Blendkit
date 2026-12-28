@@ -39,6 +39,7 @@ from bpy.types import Operator
 from . import (
     asset_inspector,
     autothumb,
+    bg_blender,
     categories,
     client_lib,
     client_tasks,
@@ -49,6 +50,8 @@ from . import (
     reports,
     search,
     ui_panels,
+    upload_bg,
+    upload_errors,
     utils,
 )
 from .asset_bar import asset_bar_op
@@ -350,16 +353,14 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     Returns
     -------
     export_data- all extra data that the process needs to upload and communicate with UI from a thread.
-        - eval_path_computing - string path to UI prop that denotes if upload is still running
-        - eval_path_state - string path to UI prop that delivers messages about upload to ui
-        - eval_path - path to object holding upload data to be able to access it with various further commands
+        - eval_path - "bpy.data.<collection>['<name>']" of the datablock holding upload data, read back
+          by get_upload_target() (key name and format kept: the Client passes only known keys back)
         - models - in case of model upload, list of objects
         - thumbnail_path - path to thumbnail file
 
     upload_data - asset_data generated from the ui properties
 
     """
-    user_preferences = bpy.context.preferences.addons[__package__].preferences
     export_data: dict[str, Any] = {
         # "type": asset_type,
     }
@@ -389,13 +390,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         if utils.experimental_enabled() and props.wire_thumbnail:
             export_data["wire_thumbnail_path"] = bpy.path.abspath(props.wire_thumbnail)
 
-        eval_path_computing = (
-            "bpy.data.objects['%s'].blenderkit.uploading" % mainmodel.name
-        )
-        eval_path_state = (
-            "bpy.data.objects['%s'].blenderkit.upload_state" % mainmodel.name
-        )
-        eval_path = "bpy.data.objects['%s']" % mainmodel.name
+        datablock_collection, datablock_name = "objects", mainmodel.name
 
         upload_data = {
             "assetType": asset_type.lower(),
@@ -474,8 +469,8 @@ def get_upload_data(caller=None, context=None, asset_type=None):
             "design_variant",
         ]
         for p in optional_params:
-            if eval("props.%s" % p) != "":
-                upload_params[sub_to_camel(p)] = eval("props.%s" % p)
+            if getattr(props, p) != "":
+                upload_params[sub_to_camel(p)] = getattr(props, p)
 
         if props.use_design_year:
             upload_params["designYear"] = props.design_year
@@ -492,9 +487,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         export_data["scene"] = s.name
         export_data["thumbnail_path"] = bpy.path.abspath(props.thumbnail)
 
-        eval_path_computing = "bpy.data.scenes['%s'].blenderkit.uploading" % s.name
-        eval_path_state = "bpy.data.scenes['%s'].blenderkit.upload_state" % s.name
-        eval_path = "bpy.data.scenes['%s']" % s.name
+        datablock_collection, datablock_name = "scenes", s.name
 
         engines = [props.engine.lower()]
         if props.engine1 != "NONE":
@@ -557,9 +550,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         # mat analytics happen here, since they don't take up any time...
         asset_inspector.check_material(props, mat)
 
-        eval_path_computing = "bpy.data.materials['%s'].blenderkit.uploading" % mat.name
-        eval_path_state = "bpy.data.materials['%s'].blenderkit.upload_state" % mat.name
-        eval_path = "bpy.data.materials['%s']" % mat.name
+        datablock_collection, datablock_name = "materials", mat.name
 
         engine = props.engine
         if engine == "OTHER":
@@ -603,9 +594,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         export_data["brush"] = str(brush.name)
         export_data["thumbnail_path"] = bpy.path.abspath(props.thumbnail)
 
-        eval_path_computing = "bpy.data.brushes['%s'].blenderkit.uploading" % brush.name
-        eval_path_state = "bpy.data.brushes['%s'].blenderkit.upload_state" % brush.name
-        eval_path = "bpy.data.brushes['%s']" % brush.name
+        datablock_collection, datablock_name = "brushes", brush.name
 
         # mat analytics happen here, since they don't take up any time...
 
@@ -645,9 +634,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
         export_data["hdr_filepath"] = str(bpy.path.abspath(image.filepath))
         # export_data["thumbnail_path"] = bpy.path.abspath(brush.icon_filepath)
 
-        eval_path_computing = "bpy.data.images['%s'].blenderkit.uploading" % image.name
-        eval_path_state = "bpy.data.images['%s'].blenderkit.upload_state" % image.name
-        eval_path = "bpy.data.images['%s']" % image.name
+        datablock_collection, datablock_name = "images", image.name
 
         # mat analytics happen here, since they don't take up any time...
 
@@ -691,13 +678,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
 
         export_data["nodegroup"] = str(asset.name)
         export_data["thumbnail_path"] = bpy.path.abspath(props.thumbnail)
-        eval_path_computing = (
-            f"bpy.data.node_groups['{asset.name}'].blenderkit.uploading"
-        )
-        eval_path_state = (
-            f"bpy.data.node_groups['{asset.name}'].blenderkit.upload_state"
-        )
-        eval_path = f"bpy.data.node_groups['{asset.name}']"
+        datablock_collection, datablock_name = "node_groups", asset.name
 
         # mat analytics happen here, since they don't take up any time...
 
@@ -738,7 +719,6 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     upload_data["license"] = props.license
     upload_data["isFree"] = props.is_free == "FREE"
     upload_data["isPrivate"] = props.is_private == "PRIVATE"
-    upload_data["token"] = user_preferences.api_key
 
     # author name (server fills in the real author from the API key, but the
     # background packing process needs it to write asset_data.author into the
@@ -753,9 +733,7 @@ def get_upload_data(caller=None, context=None, asset_type=None):
     # if props.asset_base_id != '':
     export_data["assetBaseId"] = props.asset_base_id
     export_data["id"] = props.id
-    export_data["eval_path_computing"] = eval_path_computing
-    export_data["eval_path_state"] = eval_path_state
-    export_data["eval_path"] = eval_path
+    export_data["eval_path"] = f"bpy.data.{datablock_collection}['{datablock_name}']"
     bk_logger.info("export_data:" + str(export_data))
 
     return export_data, upload_data
@@ -1414,6 +1392,12 @@ def prepare_asset_data(self, context, asset_type, reupload, upload_set):
     export_data["source_filepath"] = os.path.join(
         export_data["temp_dir"], "export_blenderkit" + ext
     )
+    with open(
+        os.path.join(export_data["temp_dir"], upload_bg.PROJECT_DIR_FILE),
+        "w",
+        encoding="utf-8",
+    ) as f:
+        f.write(os.path.dirname(bpy.data.filepath))
     if asset_type != "HDR":
         # if this isn't here, blender crashes.
         if bpy.app.version >= (3, 0, 0):
@@ -1690,7 +1674,20 @@ class UploadOperator(Operator):
         set_upload_status(props, "Upload initiating...")
         props.uploading = True
 
-        client_lib.asset_upload(upload_data, export_data, upload_set)
+        try:
+            response = client_lib.asset_upload(upload_data, export_data, upload_set)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            bk_logger.error("Could not hand the upload over to the Client: %s", e)
+            props.uploading = False
+            message = (
+                "Upload failed: the Blendkit Client is not responding.\n"
+                "It restarts by itself. Wait a minute and upload again. "
+                "If it keeps failing, restart Blender."
+            )
+            set_upload_status(props, message)
+            self.report({"ERROR"}, message)
+            return {"CANCELLED"}
 
         return {"FINISHED"}
 
@@ -1925,49 +1922,70 @@ class AssetVerificationStatusChange(Operator):
         return {"RUNNING_MODAL"}
 
 
-def handle_asset_upload(task: client_tasks.Task):
-    asset = eval(f"{task.data['export_data']['eval_path']}.blenderkit")
-    asset.upload_state = task.message
-    if task.status == "error":
-        asset.uploading = False
-        if task.result == {}:
-            return reports.add_report(
-                task.message, type="ERROR", details=task.message_detailed
-            )
+_UPLOAD_TARGET_PATH = re.compile(
+    r"bpy\.data\.(objects|scenes|materials|brushes|images|node_groups)\['(.*)'\]",
+    re.DOTALL,
+)
 
-        # crazy shit to parse stupid Django inconsistent error messages
-        if "detail" in task.result:
-            if type(task.result["detail"]) == dict:
-                for key in task.result["detail"]:
-                    bk_logger.info("detail key " + str(key))
-                    if type(task.result["detail"][key]) == list:
-                        for item in task.result["detail"][key]:
-                            asset.upload_state += f"\n- {key}: {item}"
-                    else:
-                        asset.upload_state += f"\n- {key}: {task.result['detail'][key]}"
-                return reports.add_report(
-                    f"{task.message}: {task.result['detail']}",
-                    type="ERROR",
-                    details=task.message_detailed,
-                )
-            if type(task.result["detail"]) == list:
-                for item in task.result["detail"]:
-                    asset.upload_state += f"\n- {item}"
-                return reports.add_report(
-                    f"{task.message}: {task.result['detail']}",
-                    type="ERROR",
-                    details=task.message_detailed,
-                )
-        else:
-            asset.upload_state += f"\n {task.result}"
-            return reports.add_report(
-                f"{task.message}: {task.result}",
-                type="ERROR",
-                details=task.message_detailed,
-            )
+
+def get_upload_target(export_data: dict):
+    """Return the blenderkit props of the uploaded datablock, or None when it no longer exists."""
+    match = _UPLOAD_TARGET_PATH.fullmatch(export_data["eval_path"])
+    if match is None:
+        bk_logger.warning("Unknown upload target %r", export_data["eval_path"])
+        return None
+    datablock = bg_blender.get_datablock(match.group(1), match.group(2))
+    if datablock is None:
+        return None
+    return datablock.blenderkit
+
+
+def get_skipped_files(export_data: dict) -> list[str]:
+    """Return the linked files upload_bg.py left out of the asset, see SKIPPED_FILES_FILE."""
+    path = os.path.join(export_data.get("temp_dir", ""), upload_bg.SKIPPED_FILES_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        bk_logger.warning("Could not read the list of skipped files: %s", e)
+        return []
+
+
+def handle_asset_upload(task: client_tasks.Task):
+    # None when the datablock was deleted or renamed: the user is still notified.
+    asset = get_upload_target(task.data["export_data"])
+
+    if task.status == "error":
+        bk_logger.error("Upload error: %s, response: %s", task.message, task.result)
+        is_on_server = asset is not None and asset.asset_base_id != ""
+        text = upload_errors.explain_upload_error(
+            task.message, task.result, is_on_server
+        )
+        if asset is not None:
+            asset.uploading = False
+            asset.upload_state = text
+        return reports.add_report(
+            upload_errors.wrap_for_report(text),
+            type="ERROR",
+            details=task.message_detailed,
+        )
+
+    if asset is not None:
+        asset.upload_state = task.message
 
     if task.status == "finished":
-        asset.uploading = False
+        if asset is not None:
+            asset.uploading = False
+        skipped = get_skipped_files(task.data["export_data"])
+        if skipped:
+            text = upload_errors.explain_skipped_files(skipped)
+            if asset is not None:
+                asset.upload_state = text
+            return reports.add_report(
+                upload_errors.wrap_for_report(text), type="WARNING", timeout=30
+            )
         return reports.add_report("Upload successful")
 
 
@@ -1975,7 +1993,9 @@ def handle_asset_metadata_upload(task: client_tasks.Task):
     if task.status != "finished":
         return
 
-    asset = eval(f"{task.data['export_data']['eval_path']}.blenderkit")
+    asset = get_upload_target(task.data["export_data"])
+    if asset is None:
+        return
     new_asset_base_id = task.result.get("assetBaseId", "")
     if new_asset_base_id != "":
         asset.asset_base_id = new_asset_base_id

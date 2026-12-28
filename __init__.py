@@ -115,6 +115,7 @@ if "bpy" in locals():
     keymap_utils = reload(keymap_utils)
     upload = reload(upload)
     upload_bg = reload(upload_bg)
+    upload_errors = reload(upload_errors)
     utils = reload(utils)
     persistent_preferences = reload(persistent_preferences)
     reports = reload(reports)
@@ -193,6 +194,7 @@ else:
     from . import keymap_utils
     from . import upload
     from . import upload_bg
+    from . import upload_errors
     from . import utils
     from . import persistent_preferences
     from . import reports

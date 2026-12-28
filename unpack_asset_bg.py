@@ -63,6 +63,17 @@ _ASSET_TYPE_DIRS = {
 }
 
 
+def _texture_file_name(name):
+    """Return a plain file name, so the texture always lands in the textures folder.
+
+    Folders and drive letters in an image name are dropped.
+    """
+    name = name.replace("\\", "/").split("/")[-1].split(":")[-1]
+    if name in ("", ".", ".."):
+        return "texture"
+    return name
+
+
 def get_texture_filepath(tex_dir_path, image, resolution="blend", source_path=""):
     if source_path:
         path = source_path
@@ -77,6 +88,7 @@ def get_texture_filepath(tex_dir_path, image, resolution="blend", source_path=""
     image_file_name = bpy.path.basename(path)
     if image_file_name == "":
         image_file_name = image.name.split(".")[0]
+    image_file_name = _texture_file_name(image_file_name)
 
     # check if there is already an image with same name and thus also assigned path
     # (can happen easily with generated tex sets and more materials)

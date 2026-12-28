@@ -95,7 +95,9 @@ class TestThumbnailQueue(unittest.TestCase):
 
     def _enqueue(self, angle="ANGLE_1", wire=False):
         uid = thumbnail_queue.new_uid()
-        jpg = os.path.join(self.tmp, f"thumb_{uid}.jpg")
+        kind = "WIREFRAME" if wire else "REGULAR"
+        stem = thumbnail_queue.candidate_file_stem("chair", uid, kind)
+        jpg = os.path.join(self.tmp, f"{stem}.jpg")
         args = {
             "thumbnail_angle": angle,
             "thumbnail_snap_to": "GROUND",
@@ -207,6 +209,56 @@ class TestThumbnailQueue(unittest.TestCase):
         self.assertIsNone(self._candidate(first))
         self.assertFalse(os.path.isfile(first_jpg))
         self.assertEqual(self.ob.blenderkit.thumbnail, second_jpg)
+
+    def _finished_candidate_pointing_at(self, path_for_uid):
+        uid, _, _ = self._enqueue()
+        thumbnail_queue._tick()
+        self._finish_running()
+        path = path_for_uid(uid)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for file_path in (path, os.path.splitext(path)[0] + ".blend"):
+            with open(file_path, "wb") as f:
+                f.write(b"keep")
+            self.addCleanup(os.remove, file_path)
+        self._candidate(uid).filepath = path
+        return uid, path
+
+    def test_remove_operator_keeps_file_with_foreign_name(self):
+        uid, path = self._finished_candidate_pointing_at(
+            lambda _uid: os.path.join(self.tmp, "notes.png")
+        )
+        bpy.ops.object.blenderkit_remove_thumbnail_candidate(uid=uid)
+        self.assertIsNone(self._candidate(uid))
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "notes.blend")))
+
+    def test_remove_operator_keeps_file_outside_render_folder(self):
+        uid, path = self._finished_candidate_pointing_at(
+            lambda uid: os.path.join(
+                self.tmp,
+                "other",
+                thumbnail_queue.candidate_file_stem("chair", uid) + ".jpg",
+            )
+        )
+        bpy.ops.object.blenderkit_remove_thumbnail_candidate(uid=uid)
+        self.assertIsNone(self._candidate(uid))
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(os.path.isfile(os.path.splitext(path)[0] + ".blend"))
+
+    def test_candidate_files_only_lists_thumbnailer_files(self):
+        def files(filepath, uid="abcd1234", kind="REGULAR"):
+            candidate = SimpleNamespace(filepath=filepath, uid=uid, kind=kind)
+            return thumbnail_queue.candidate_files(candidate)
+
+        own = os.path.join(self.tmp, "chair_thumb_abcd1234.jpg")
+        self.assertEqual(files(own), [own, own[:-4] + ".blend"])
+        wire = os.path.join(self.tmp, "chair_wire_abcd1234.png")
+        self.assertEqual(files(wire, kind="WIREFRAME"), [wire, wire[:-4] + ".blend"])
+        self.assertEqual(files("/opt/homebrew/bin/brew"), [])
+        self.assertEqual(files(os.path.join(self.tmp, "chair_thumb_abcd1234")), [])
+        self.assertEqual(files(os.path.join(self.tmp, "chair_thumb_other.jpg")), [])
+        self.assertEqual(files(own, uid=""), [])
+        self.assertEqual(files(""), [])
 
     def _three_finished(self):
         uids = [self._enqueue()[0] for _ in range(3)]

@@ -4,13 +4,14 @@ import os
 import ssl
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from unittest import mock
 
 
 if __package__:
     __package__ = __package__.rsplit(".tests", 1)[0]
 
-from . import addon_updater, global_vars
+from . import addon_updater, addon_updater_ops, global_vars
 
 
 class UpdaterStateTests(unittest.TestCase):
@@ -88,6 +89,68 @@ class UpdaterStateTests(unittest.TestCase):
 LINK = "https://github.com/blenderkit/blenderkit/releases/download/v1/b.zip"
 
 
+class UpdaterCachedResultTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.updater = addon_updater.SingletonUpdater()
+        self.updater._updater_path = directory.name
+        self.updater.set_check_interval(enabled=True, days=10)
+        self.updater.set_updater_json()
+        self.updater._update_ready = True
+        self.updater._update_version = (3, 21, 13)
+        self.updater._update_link = LINK
+        self.updater.save_updater_json()
+        self.updater._update_ready = None
+        self.callback = mock.Mock()
+        start = mock.patch.object(self.updater, "start_async_check_update")
+        self.start_check = start.start()
+        self.addCleanup(start.stop)
+
+    def cache_checked(self, ago):
+        self.updater.json["last_check"] = str(datetime.now() - ago)
+
+    def test_cached_update_within_interval_is_offered_without_new_check(self):
+        self.cache_checked(timedelta(hours=2))
+        self.updater.check_for_update_async(self.callback)
+        self.callback.assert_called_once_with(True)
+        self.start_check.assert_not_called()
+        self.assertEqual(self.updater.update_link, LINK)
+
+    def test_no_cached_update_waits_for_interval(self):
+        self.updater.save_updater_json()
+        self.cache_checked(timedelta(days=2))
+        self.updater.check_for_update_async(self.callback)
+        self.start_check.assert_called_once_with(False, self.callback)
+
+    def test_cached_update_a_day_old_is_checked_again_within_interval(self):
+        self.cache_checked(timedelta(days=2))
+        self.updater.check_for_update_async(self.callback)
+        self.callback.assert_not_called()
+        self.start_check.assert_called_once_with(True, self.callback)
+        self.assertIsNone(self.updater.update_ready)
+
+    def test_failed_check_keeps_the_stored_offer(self):
+        self.cache_checked(timedelta(days=2))
+        last_check = self.updater.json["last_check"]
+        with open(self.updater.get_json_path(), "w", encoding="utf-8") as f:
+            json.dump(self.updater.json, f)
+        self.updater._current_version = (3, 21, 12)
+        self.updater._user = "BlenderKit"
+        self.updater._repo = "Blendkit"
+
+        def offline(_url):
+            self.updater._error = "URL error, check internet connection"
+
+        with mock.patch.object(self.updater, "get_api", side_effect=offline):
+            self.updater.check_for_update(now=True)
+
+        self.assertFalse(self.updater.update_ready)
+        self.assertTrue(self.updater.json["update_ready"])
+        self.assertEqual(self.updater.json["version_text"]["link"], LINK)
+        self.assertEqual(self.updater.json["last_check"], last_check)
+
+
 class UpdaterSSLContextTests(unittest.TestCase):
     def test_verification_enabled_by_default(self):
         with mock.patch.object(global_vars, "PREFS", {}):
@@ -144,3 +207,11 @@ class UpdaterChecksumTests(unittest.TestCase):
         self.updater._update_link = LINK
         self.updater.save_updater_json()
         self.assertEqual(self.updater.json["version_text"]["sha256"], self.sha256)
+
+
+class UpdaterRepositoryTests(unittest.TestCase):
+    def test_releases_are_read_from_the_current_repository_name(self):
+        self.assertEqual(
+            addon_updater_ops.updater.form_repo_url(),
+            "https://api.github.com/repos/BlenderKit/Blendkit",
+        )

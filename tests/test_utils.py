@@ -598,3 +598,56 @@ class TestUITextureCleanup(unittest.TestCase):
             self.assertIsNone(ui_bgl.path_to_gpu_texture(path))
         self.assertEqual(img.source, "GENERATED")
         self.assertEqual(img.filepath_raw, "")
+
+
+class OpenWebUrlTestCase(unittest.TestCase):
+    REJECTED = (
+        "file:///etc/passwd",
+        "javascript:x",
+        "ms-msdt:x",
+        "vscode://x",
+        "https://user:pw@x",
+        "https://user@www.blendkit.com/x",
+        "www.blendkit.com/x",
+        "https://",
+        "http://[x",
+        "",
+    )
+
+    def test_is_web_url_accepts_http_and_https_pages(self):
+        for url in ("https://www.blendkit.com/x", "http://example.com"):
+            with self.subTest(url=url):
+                self.assertTrue(utils.is_web_url(url))
+
+    def test_is_web_url_rejects_other_links(self):
+        for url in self.REJECTED:
+            with self.subTest(url=url):
+                self.assertFalse(utils.is_web_url(url))
+
+    def test_open_web_url_opens_web_page(self):
+        with mock.patch.object(utils.bpy, "ops") as ops:
+            self.assertTrue(utils.open_web_url("https://www.blendkit.com/x"))
+        ops.wm.url_open.assert_called_once_with(url="https://www.blendkit.com/x")
+
+    def test_open_web_url_does_not_open_other_links(self):
+        for url in self.REJECTED:
+            with (
+                self.subTest(url=url),
+                mock.patch.object(utils.bpy, "ops") as ops,
+                self.assertLogs(utils.bk_logger, level="WARNING"),
+            ):
+                self.assertFalse(utils.open_web_url(url))
+                ops.wm.url_open.assert_not_called()
+
+    def test_url_operator_cancels_other_links(self):
+        from . import search
+
+        operator = types.SimpleNamespace(url="file:///etc/passwd", report=mock.Mock())
+        with (
+            mock.patch.object(utils.bpy, "ops") as ops,
+            self.assertLogs(utils.bk_logger, level="WARNING"),
+        ):
+            result = search.UrlOperator.execute(operator, bpy.context)
+        self.assertEqual(result, {"CANCELLED"})
+        ops.wm.url_open.assert_not_called()
+        operator.report.assert_called_once()

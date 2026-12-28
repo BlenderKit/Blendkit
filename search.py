@@ -2598,7 +2598,9 @@ class UrlOperator(Operator):
         return properties.tooltip
 
     def execute(self, context):
-        bpy.ops.wm.url_open(url=self.url)
+        if not utils.open_web_url(self.url):
+            self.report({"WARNING"}, "This link is not a web page")
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
