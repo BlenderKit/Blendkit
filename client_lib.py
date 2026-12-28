@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import dataclasses
 import getpass
+import hashlib
+import hmac
 import logging
 import os
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
@@ -91,14 +94,97 @@ def token_headers(port: Union[str, int, None]) -> dict[str, str]:
     return {}
 
 
+CHALLENGE_HEADER = "Blendkit-Client-Challenge"
+PROOF_HEADER = "Blendkit-Client-Proof"
+# Longest wait for the answer to /hello, for requests which allow long responses.
+HELLO_READ_TIMEOUT = 5
+# Clients up to 1.14.4 do not know /hello. They are used with a warning, because
+# another Blender with an older add-on may have started one.
+# TODO: set to False in the release after the one which bundles a newer Client.
+ALLOW_CLIENT_WITHOUT_HELLO = True
+_ports_without_hello: set[Union[str, int, None]] = set()
+
+
+class UnknownClientError(requests.HTTPError):
+    """Another program answers on the port of the Blendkit-Client.
+
+    It is an HTTPError, so that timer.handle_failed_reports switches the port.
+    """
+
+
+def client_proof(token: str, challenge: str, port: Union[str, int, None]) -> str:
+    """Compute the answer to a challenge.
+
+    Mirrors ``clientProof`` in bk_client/client/access_token.go.
+    """
+    message = f"{challenge}:{port}".encode()
+    return hmac.new(token.encode(), message, hashlib.sha256).hexdigest()
+
+
+def verify_client(
+    session: requests.Session,
+    port: Union[str, int, None],
+    timeout: tuple[float, float] = TIMEOUT,
+) -> None:
+    """Check that the program on *port* is the Client which stored the token file.
+
+    Sends neither the token nor any user data. The session keeps the connection
+    open, so its next request goes to the same program.
+
+    Args:
+        session: The session which makes the following request.
+        port: The port of the Client.
+        timeout: The connect and read timeouts in seconds.
+
+    Raises:
+        UnknownClientError: The program did not prove that it knows the token.
+    """
+    challenge = secrets.token_hex(32)
+    connect_timeout, read_timeout = timeout
+    # Not session.get(), which would call verify_client() again.
+    response = requests.Session.request(
+        session,
+        "GET",
+        f"http://127.0.0.1:{port}/hello",
+        headers={CHALLENGE_HEADER: challenge},
+        timeout=(connect_timeout, min(read_timeout, HELLO_READ_TIMEOUT)),
+        proxies=NO_PROXIES,
+        allow_redirects=False,
+    )
+    proof = response.headers.get(PROOF_HEADER)
+    if proof is None and response.status_code == 404 and ALLOW_CLIENT_WITHOUT_HELLO:
+        if port not in _ports_without_hello:
+            _ports_without_hello.add(port)
+            bk_logger.warning(
+                "Blendkit-Client on port %s is outdated. Please update Blendkit in"
+                " all programs which use it.",
+                port,
+            )
+        return
+    # Read after the response: a starting Client stores the token before it answers.
+    token = token_headers(port).get(TOKEN_HEADER, "")
+    if (
+        not token
+        or proof is None
+        or not hmac.compare_digest(
+            proof.encode(), client_proof(token, challenge, port).encode()
+        )
+    ):
+        raise UnknownClientError(
+            f"Port {port} is used by another program", response=response
+        )
+
+
 class ClientSession(requests.Session):
-    """Session for requests to the Blendkit-Client, which carry its token."""
+    """Session for requests to the Blendkit-Client, which carry its token.
+
+    Each request is sent only after verify_client() on the same connection.
+    """
 
     def request(self, method, url, **kwargs):
-        headers = {
-            **(kwargs.pop("headers", None) or {}),
-            **token_headers(urlsplit(url).port),
-        }
+        port = urlsplit(url).port
+        verify_client(self, port, kwargs.get("timeout") or TIMEOUT)
+        headers = {**(kwargs.pop("headers", None) or {}), **token_headers(port)}
         return super().request(method, url, headers=headers, **kwargs)
 
 
@@ -546,13 +632,16 @@ def set_usage_data_opt_out(opt_out: bool) -> requests.Response:
 applying_client_settings = False
 
 
+_refused_server: Optional[str] = None
+
+
 def handle_settings_task(task) -> None:
     """Mirror the Client's shared settings into the add-on preferences.
 
     The Client broadcasts its settings on every report. Apply the server even
     when the opt-out is absent or already matches the local preference.
     """
-    global applying_client_settings
+    global applying_client_settings, _refused_server
     shared = (task.result or {}).get("shared") or {}
     if "server" in shared:
         server = shared["server"]
@@ -560,12 +649,14 @@ def handle_settings_task(task) -> None:
             bk_logger.warning("Ignoring non-text server address from Client settings")
         else:
             server = server.strip().rstrip("/")
-            if server != global_vars.SERVER:
+            # The settings come with every report, so a refusal is logged once.
+            if server not in (global_vars.SERVER, _refused_server):
                 from . import paths
 
                 try:
                     paths.set_server(server)
                 except ValueError as exc:
+                    _refused_server = server
                     bk_logger.warning("Ignoring invalid Client server setting: %s", exc)
                 else:
                     bk_logger.info("Server updated from Client settings: %s", server)

@@ -16,8 +16,10 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
+import http.server
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -37,6 +39,7 @@ if __package__:
 from . import (
     client_lib,
     client_tasks,
+    client_thread,
     datas,
     download,
     global_vars,
@@ -190,6 +193,9 @@ class TestClientServerSettings(unittest.TestCase):
             "",
             "file:///tmp/server",
             "https://user:password@example.test",
+            "https://example.test",
+            "http://www.blendkit.com",
+            "https://blendkit.com.example.test",
             7,
         ):
             with self.subTest(server=server):
@@ -201,6 +207,30 @@ class TestClientServerSettings(unittest.TestCase):
                 self.assertEqual(global_vars.SERVER, self.original_server)
                 self.assertEqual(paths.BLENDKIT_API, original_api)
                 self.assertFalse(self.preferences.send_usage_data)
+
+    def test_refused_server_is_logged_once(self):
+        task = mock.Mock(result={"shared": {"server": "https://once.example.test"}})
+        with self.assertLogs(client_lib.bk_logger, level="WARNING") as logs:
+            client_lib.handle_settings_task(task)
+            client_lib.handle_settings_task(task)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_allowed_servers(self):
+        for server in (
+            "https://www.blendkit.com",
+            "https://staging.blenderkit.com",
+            "http://localhost:8001",
+            "http://127.0.0.1:8001",
+            "https://custom.example.test",
+        ):
+            with (
+                self.subTest(server=server),
+                mock.patch.object(
+                    paths, "STARTUP_SERVER", "https://custom.example.test"
+                ),
+            ):
+                paths.set_server(server)
+                self.assertEqual(global_vars.SERVER, server)
 
 
 @unittest.skipIf(os.getenv("TESTS_TYPE") == "FAST", "slow")
@@ -534,7 +564,10 @@ class TestClientSession(unittest.TestCase):
     """Requests carry the token which the Client on the port has stored."""
 
     def _sent_token(self, port):
-        with mock.patch.object(requests.Session, "send") as send:
+        with (
+            mock.patch.object(client_lib, "verify_client"),
+            mock.patch.object(requests.Session, "send") as send,
+        ):
             with client_lib.ClientSession() as session:
                 session.post(f"http://127.0.0.1:{port}/v1.14/report", json={})
         return send.call_args.args[0].headers.get(client_lib.TOKEN_HEADER)
@@ -554,6 +587,194 @@ class TestClientSession(unittest.TestCase):
             self.assertTrue(
                 path.endswith(os.path.join("blendkit_client", "tokens", "1234"))
             )
+
+
+class FakeClient(http.server.ThreadingHTTPServer):
+    """Local server which records requests and answers /hello as told by *hello*."""
+
+    daemon_threads = True
+
+    def __init__(self, hello):
+        super().__init__(("127.0.0.1", 0), FakeClientHandler)
+        self.hello = hello
+        self.requests = []
+        self.connections = set()
+
+    @property
+    def port(self):
+        return self.server_address[1]
+
+
+class FakeClientHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _answer(self, status, headers=None, body=b""):
+        length = int(self.headers.get("Content-Length") or 0)
+        content = self.rfile.read(length)
+        self.server.requests.append((self.path, dict(self.headers), content))
+        self.server.connections.add(self.client_address)
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        challenge = self.headers.get(client_lib.CHALLENGE_HEADER)
+        self._answer(*self.server.hello(challenge, self.server.port))
+
+    def do_POST(self):
+        self._answer(200, body=b"[]")
+
+    def log_message(self, *args):
+        pass
+
+
+class TestVerifyClient(unittest.TestCase):
+    """The token and the API key are sent only to the Client."""
+
+    TOKEN = "stored-token"
+    DATA = {"api_key": "secret-api-key"}
+
+    def _start(self, hello):
+        server = FakeClient(hello)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.token_path = os.path.join(directory.name, "token")
+        with open(self.token_path, "w", encoding="utf-8") as file:
+            file.write(self.TOKEN)
+        patch = mock.patch.object(
+            client_lib, "token_paths", return_value=[self.token_path]
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        client_lib._ports_without_hello.clear()
+
+    def _genuine(self, challenge, port):
+        proof = client_lib.client_proof(self.TOKEN, challenge, port)
+        return 204, {client_lib.PROOF_HEADER: proof}
+
+    def _report(self, server):
+        url = f"http://127.0.0.1:{server.port}/v1.14/report"
+        return client_lib.request_report(url, self.DATA)
+
+    def _assert_refused(self, hello):
+        server = self._start(hello)
+        with self.assertRaises(client_lib.UnknownClientError):
+            self._report(server)
+        self.assertEqual([path for path, _, _ in server.requests], ["/hello"])
+        sent = repr(server.requests)
+        self.assertNotIn(self.TOKEN, sent)
+        self.assertNotIn(self.DATA["api_key"], sent)
+
+    def test_proof_is_the_same_as_in_client(self):
+        """TestClientProofValue in bk_client expects the same value."""
+        self.assertEqual(
+            client_lib.client_proof("token", "challenge", 62485),
+            "2e0d42de8a877c125745f4fb5188f12a59185d3e84c60d7742cfbcc753b9eb14",
+        )
+
+    def test_client_gets_request_on_verified_connection(self):
+        server = self._start(self._genuine)
+        self.assertEqual(self._report(server), [])
+        hello, report = server.requests
+        self.assertEqual(hello[0], "/hello")
+        self.assertNotIn(client_lib.TOKEN_HEADER, hello[1])
+        self.assertEqual(hello[2], b"")
+        self.assertEqual(report[1][client_lib.TOKEN_HEADER], self.TOKEN)
+        self.assertIn(b"secret-api-key", report[2])
+        self.assertEqual(len(server.connections), 1)
+
+    def test_each_request_has_new_challenge(self):
+        server = self._start(self._genuine)
+        for _ in range(2):
+            self._report(server)
+        challenges = {
+            headers[client_lib.CHALLENGE_HEADER]
+            for path, headers, _ in server.requests
+            if path == "/hello"
+        }
+        self.assertEqual(len(challenges), 2)
+
+    def test_answer_without_proof_is_refused(self):
+        for status in (200, 204, 401, 500):
+            with self.subTest(status=status):
+                self._assert_refused(lambda challenge, port, s=status: (s,))
+
+    def test_redirect_is_refused(self):
+        client = self._start(self._genuine)
+        self._assert_refused(
+            lambda challenge, port: (
+                307,
+                {"Location": f"http://127.0.0.1:{client.port}/hello"},
+            )
+        )
+        self.assertEqual(client.requests, [])
+
+    def test_wrong_proof_is_refused(self):
+        for proof in ("", "\xe9", client_lib.client_proof("other", "", 1)):
+            with self.subTest(proof=proof):
+                self._assert_refused(
+                    lambda challenge, port, p=proof: (
+                        204,
+                        {client_lib.PROOF_HEADER: p},
+                    )
+                )
+
+    def test_proof_for_other_port_is_refused(self):
+        self._assert_refused(lambda challenge, port: self._genuine(challenge, port + 1))
+
+    def test_proof_with_missing_token_file_is_refused(self):
+        os.remove(self.token_path)
+        self._assert_refused(
+            lambda challenge, port: (
+                204,
+                {client_lib.PROOF_HEADER: client_lib.client_proof("", challenge, port)},
+            )
+        )
+
+    def test_older_client_is_used_with_one_warning(self):
+        server = self._start(lambda challenge, port: (404,))
+        with (
+            mock.patch.object(client_lib, "ALLOW_CLIENT_WITHOUT_HELLO", True),
+            self.assertLogs(client_lib.bk_logger, level="WARNING") as logs,
+        ):
+            self._report(server)
+            self._report(server)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_older_client_is_refused_once_not_allowed(self):
+        with mock.patch.object(client_lib, "ALLOW_CLIENT_WITHOUT_HELLO", False):
+            self._assert_refused(lambda challenge, port: (404,))
+
+    def test_threaded_polling_is_refused_too(self):
+        server = self._start(lambda challenge, port: (200, None, b"[]"))
+        client_thread.drain_reports()
+        self.addCleanup(client_thread.reset_failure_count)
+        self.addCleanup(client_thread.drain_reports)
+        with (
+            mock.patch.object(
+                client_thread,
+                "_report_url",
+                f"http://127.0.0.1:{server.port}/v1.14/report",
+            ),
+            mock.patch.object(client_thread, "_report_data", dict(self.DATA)),
+        ):
+            client_thread._poll_reports()
+        batches, error, _ = client_thread.drain_reports()
+        self.assertEqual(batches, [])
+        self.assertIsInstance(error, client_lib.UnknownClientError)
+        self.assertEqual([path for path, _, _ in server.requests], ["/hello"])
 
 
 class TestRequestReport(unittest.TestCase):

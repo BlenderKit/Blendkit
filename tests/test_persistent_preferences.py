@@ -169,6 +169,26 @@ class TestLoadPreferencesEarlyReturns(unittest.TestCase):
             self.assertFalse(os.path.exists(target))
 
 
+class TestLoadedPreferences(unittest.TestCase):
+    def test_client_port_is_not_loaded(self):
+        user_prefs = mock.MagicMock(client_port="62485")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "preferences.json")
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump({"client_port": "1234", "tips_on_start": False}, f)
+            with (
+                mock.patch.object(pp, "get_preferences_path", return_value=target),
+                mock.patch.object(pp, "bpy") as bpy_mock,
+                mock.patch.object(pp.utils, "apply_thumbnail_settings_from_dict"),
+            ):
+                bpy_mock.context.preferences.addons[
+                    pp.__package__
+                ].preferences = user_prefs
+                pp.load_preferences_from_JSON()
+        self.assertEqual(user_prefs.client_port, "62485")
+        self.assertIs(user_prefs.tips_on_start, False)
+
+
 class TestPropertyKeepPreferencesUpdated(unittest.TestCase):
     def test_keep_true_just_saves(self):
         user_prefs = SimpleNamespace(keep_preferences=True)

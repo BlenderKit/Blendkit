@@ -163,9 +163,7 @@ def load_preferences_from_JSON():
         bk_logger.warning("Failed to load collection_click: %s", e)
 
     # NETWORK
-    user_preferences.client_port = prefs.get(
-        "client_port", user_preferences.client_port
-    )
+    # client_port is not loaded: global_dir may be shared by more computers or users.
     user_preferences.ip_version = prefs.get("ip_version", user_preferences.ip_version)
     try:
         user_preferences.ssl_context = prefs.get(

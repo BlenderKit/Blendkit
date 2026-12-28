@@ -41,6 +41,26 @@ bk_logger = logging.getLogger(__name__)
 BLENDKIT_MANUAL_URL = "https://youtu.be/0P8ZjfbUjeA"
 
 
+STARTUP_SERVER = global_vars.SERVER.strip().rstrip("/")
+
+
+def is_allowed_server(server: str) -> bool:
+    """Tell whether the add-on may use the server.
+
+    Allows a Blendkit server, a local development server, and the one given at the
+    start by BLENDKIT_SERVER. Mirrors ``isAllowedServer`` in
+    bk_client/client/allowed_targets.go.
+    """
+    parsed = urlsplit(server)
+    host = parsed.hostname or ""
+    if parsed.scheme == "https" and any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in ("blendkit.com", "blenderkit.com")
+    ):
+        return True
+    return host in ("localhost", "127.0.0.1", "::1") or server == STARTUP_SERVER
+
+
 def set_server(server: str) -> None:
     """Update the server and every URL derived from it without reloading modules."""
     global BLENDKIT_API, BLENDKIT_OAUTH_LANDING_URL, BLENDKIT_PLANS_URL
@@ -66,6 +86,8 @@ def set_server(server: str) -> None:
         raise ValueError(
             "Server must be an HTTP(S) base URL without credentials, query or fragment"
         )
+    if not is_allowed_server(server):
+        raise ValueError(f"Not a Blendkit server: {server}")
 
     old_server = global_vars.SERVER
     global_vars.SERVER = server
