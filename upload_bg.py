@@ -295,9 +295,11 @@ def get_deps_files_and_dirs(project_dir: str):
                 domain = getattr(mod, "domain_settings", None)
                 if domain is not None:
                     cache_dir = getattr(domain, "cache_directory", "")
-                    if cache_dir and _abspath(cache_dir) in deps_dirs:
+                    cdir = _abspath(cache_dir) if cache_dir else ""
+                    if cdir in deps_dirs:
+                        # Windows finds no name in "//cache_fluid", so use the full path.
                         domain.cache_directory = "//" + _zip_arc_for(
-                            cache_dir, deps_dirs
+                            cdir, deps_dirs
                         ).replace(os.sep, "/")
     return deps_files, deps_dirs
 
