@@ -130,6 +130,24 @@ class UpdaterCachedResultTests(unittest.TestCase):
         self.start_check.assert_called_once_with(True, self.callback)
         self.assertIsNone(self.updater.update_ready)
 
+    def test_failed_check_keeps_the_stored_offer(self):
+        self.cache_checked(timedelta(days=2))
+        last_check = self.updater.json["last_check"]
+        self.updater._current_version = (3, 21, 12)
+        self.updater._user = "BlenderKit"
+        self.updater._repo = "Blendkit"
+
+        def offline(_url):
+            self.updater._error = "URL error, check internet connection"
+
+        with mock.patch.object(self.updater, "get_api", side_effect=offline):
+            self.updater.check_for_update(now=True)
+
+        self.assertFalse(self.updater.update_ready)
+        self.assertTrue(self.updater.json["update_ready"])
+        self.assertEqual(self.updater.json["version_text"]["link"], LINK)
+        self.assertEqual(self.updater.json["last_check"], last_check)
+
 
 class UpdaterSSLContextTests(unittest.TestCase):
     def test_verification_enabled_by_default(self):

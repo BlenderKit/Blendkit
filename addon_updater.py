@@ -1418,8 +1418,10 @@ class SingletonUpdater:
         # Primary internet call, sets self._tags and self._tag_latest.
         self.get_tags()
 
-        self._json["last_check"] = str(datetime.now())
-        self.save_updater_json()
+        # A failed check (e.g. offline) keeps the stored offer and is retried next time.
+        if self._error is None or not self._json["update_ready"]:
+            self._json["last_check"] = str(datetime.now())
+            self.save_updater_json()
 
         # Can be () or ('master') in addition to branches, and version tag.
         new_version = self.version_tuple_from_text(self.tag_latest)
