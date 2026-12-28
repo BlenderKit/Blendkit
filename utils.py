@@ -27,6 +27,7 @@ import re
 import shutil
 import sys
 import tempfile
+import urllib.parse
 import uuid
 from typing import Optional, Union
 
@@ -2267,6 +2268,32 @@ def shorten_text(text: str, max_len: int = -1) -> str:
 def remove_url_protocol(text: str) -> str:
     """Remove http:// or https:// from the beginning of the text. Useful for cleaner presentation of URLs to users."""
     return re.sub(r"^https?://", "", text)
+
+
+def is_web_url(url: str) -> bool:
+    """Return whether url is an http(s) web page link without a user name or password."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme in {"http", "https"} and bool(host) and "@" not in parts.netloc
+
+
+def open_web_url(url: str) -> bool:
+    """Open url in the web browser, but only when it is an http(s) web page link.
+
+    Links from asset and author data can hold any text, and Blender's url_open
+    also opens local files and other programs.
+
+    Returns:
+        True when the link was opened.
+    """
+    if not is_web_url(url):
+        bk_logger.warning("Not opening a link that is not a web page: %s", url)
+        return False
+    bpy.ops.wm.url_open(url=url)
+    return True
 
 
 def enforce_prerelease_update_check():

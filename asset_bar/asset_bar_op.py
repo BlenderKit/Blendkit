@@ -5036,7 +5036,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             if url is None:
                 bk_logger.warning("url is none")
                 return True
-            bpy.ops.wm.url_open(url=url)
+            utils.open_web_url(url)
             return True
 
         # Shortcut: Search Similar (not for authors)

@@ -19,7 +19,7 @@ import bpy
 from bpy.props import IntProperty, StringProperty
 from bpy.types import Operator
 
-from . import icons, version_compare
+from . import icons, utils, version_compare
 
 
 EXTENSIONS_API_URL = "https://www.blendkit.com/api/v1/extensions/"
@@ -109,6 +109,9 @@ class BK_OT_buy_extension_and_watch(Operator):
     def execute(self, context):
         if not self.url:
             self.report({"ERROR"}, "No URL specified.")
+            return {"CANCELLED"}
+        if not utils.is_web_url(self.url):
+            self.report({"ERROR"}, "This link is not a web page.")
             return {"CANCELLED"}
         if self.repo_index == -1:
             self.report({"ERROR"}, "No repository index specified.")
@@ -479,7 +482,7 @@ def extension_draw_item_blenderkit(
         if value := (item_remote or item_local).website:
             col_a.label(text="Website")
             col_b.split(factor=0.5).operator(
-                "wm.url_open",
+                "wm.blenderkit_url",
                 text=exui.domain_extract_from_url(value),
                 icon="URL",
             ).url = value
