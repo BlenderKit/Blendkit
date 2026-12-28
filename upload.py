@@ -51,6 +51,7 @@ from . import (
     search,
     ui_panels,
     upload_bg,
+    upload_errors,
     utils,
 )
 from .asset_bar import asset_bar_op
@@ -1673,7 +1674,20 @@ class UploadOperator(Operator):
         set_upload_status(props, "Upload initiating...")
         props.uploading = True
 
-        client_lib.asset_upload(upload_data, export_data, upload_set)
+        try:
+            response = client_lib.asset_upload(upload_data, export_data, upload_set)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            bk_logger.error("Could not hand the upload over to the Client: %s", e)
+            props.uploading = False
+            message = (
+                "Upload failed: the Blendkit Client is not responding.\n"
+                "It restarts by itself. Wait a minute and upload again. "
+                "If it keeps failing, restart Blender."
+            )
+            set_upload_status(props, message)
+            self.report({"ERROR"}, message)
+            return {"CANCELLED"}
 
         return {"FINISHED"}
 
@@ -1926,51 +1940,52 @@ def get_upload_target(export_data: dict):
     return datablock.blenderkit
 
 
-def handle_asset_upload(task: client_tasks.Task):
-    asset = get_upload_target(task.data["export_data"])
-    if asset is None:
-        return
-    asset.upload_state = task.message
-    if task.status == "error":
-        asset.uploading = False
-        if task.result == {}:
-            return reports.add_report(
-                task.message, type="ERROR", details=task.message_detailed
-            )
+def get_skipped_files(export_data: dict) -> list[str]:
+    """Return the linked files upload_bg.py left out of the asset, see SKIPPED_FILES_FILE."""
+    path = os.path.join(export_data.get("temp_dir", ""), upload_bg.SKIPPED_FILES_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        bk_logger.warning("Could not read the list of skipped files: %s", e)
+        return []
 
-        # crazy shit to parse stupid Django inconsistent error messages
-        if "detail" in task.result:
-            if type(task.result["detail"]) == dict:
-                for key in task.result["detail"]:
-                    bk_logger.info("detail key " + str(key))
-                    if type(task.result["detail"][key]) == list:
-                        for item in task.result["detail"][key]:
-                            asset.upload_state += f"\n- {key}: {item}"
-                    else:
-                        asset.upload_state += f"\n- {key}: {task.result['detail'][key]}"
-                return reports.add_report(
-                    f"{task.message}: {task.result['detail']}",
-                    type="ERROR",
-                    details=task.message_detailed,
-                )
-            if type(task.result["detail"]) == list:
-                for item in task.result["detail"]:
-                    asset.upload_state += f"\n- {item}"
-                return reports.add_report(
-                    f"{task.message}: {task.result['detail']}",
-                    type="ERROR",
-                    details=task.message_detailed,
-                )
-        else:
-            asset.upload_state += f"\n {task.result}"
-            return reports.add_report(
-                f"{task.message}: {task.result}",
-                type="ERROR",
-                details=task.message_detailed,
-            )
+
+def handle_asset_upload(task: client_tasks.Task):
+    # None when the datablock was deleted or renamed: the user is still notified.
+    asset = get_upload_target(task.data["export_data"])
+
+    if task.status == "error":
+        bk_logger.error("Upload error: %s, response: %s", task.message, task.result)
+        is_on_server = asset is not None and asset.asset_base_id != ""
+        text = upload_errors.explain_upload_error(
+            task.message, task.result, is_on_server
+        )
+        if asset is not None:
+            asset.uploading = False
+            asset.upload_state = text
+        return reports.add_report(
+            upload_errors.wrap_for_report(text),
+            type="ERROR",
+            details=task.message_detailed,
+        )
+
+    if asset is not None:
+        asset.upload_state = task.message
 
     if task.status == "finished":
-        asset.uploading = False
+        if asset is not None:
+            asset.uploading = False
+        skipped = get_skipped_files(task.data["export_data"])
+        if skipped:
+            text = upload_errors.explain_skipped_files(skipped)
+            if asset is not None:
+                asset.upload_state = text
+            return reports.add_report(
+                upload_errors.wrap_for_report(text), type="WARNING", timeout=30
+            )
         return reports.add_report("Upload successful")
 
 

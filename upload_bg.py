@@ -76,6 +76,9 @@ def enforce_single_asset_mark(keep):
 # Name of the file in the upload temp dir that holds the folder of the uploaded
 # .blend. Only files inside that folder are packed into the asset zip.
 PROJECT_DIR_FILE = "project_dir.txt"
+# Name of the file in the upload temp dir that lists the linked files left out of
+# the asset, as JSON. The add-on shows them to the user when the upload finishes.
+SKIPPED_FILES_FILE = "skipped_files.json"
 
 # Subfolders and file types Blender writes into a fluid domain cache directory.
 _FLUID_CACHE_SUBDIRS = ("config", "data", "noise", "mesh", "particles", "guiding")
@@ -145,10 +148,11 @@ def _abspath(p: str) -> str:
     return os.path.normpath(fp) if fp else ""
 
 
-def get_deps_files_and_dirs(project_dir: str):
+def get_deps_files_and_dirs(project_dir: str, skipped_files_path: str = ""):
     """Get all dependency files to pack and the directories used to name them in the zip.
 
     Only files inside *project_dir* (the folder of the uploaded .blend) are packed.
+    The others are listed in *skipped_files_path*, when given.
     """
     deps_files: set[str] = set()
     deps_dirs: set[str] = set()
@@ -235,6 +239,9 @@ def get_deps_files_and_dirs(project_dir: str):
             f"Not packed, outside the folder of the .blend file ({len(skipped)}): "
             + ", ".join(sorted(skipped))
         )
+        if skipped_files_path:
+            with open(skipped_files_path, "w", encoding="utf-8") as f:
+                json.dump(sorted(skipped), f)
 
     # Rewrite datablock paths to relative locations
     for cf in bpy.data.cache_files:  # type: ignore[attr-defined]
@@ -672,7 +679,9 @@ if __name__ == "__main__":
                 encoding="utf-8",
             ) as f:
                 project_dir = f.read()
-            deps_files, deps_dirs = get_deps_files_and_dirs(project_dir)
+            deps_files, deps_dirs = get_deps_files_and_dirs(
+                project_dir, os.path.join(export_data["temp_dir"], SKIPPED_FILES_FILE)
+            )
 
             # skip next steps if there are no dependencies
             if not deps_files:

@@ -209,6 +209,7 @@ def draw_upload_common(layout, props, asset_type, context):
                 "invalid",
                 "remaining",
                 "quota",
+                "left out",
             )
         )
         if is_error:
@@ -219,6 +220,7 @@ def draw_upload_common(layout, props, asset_type, context):
                 text=props.upload_state,
                 icon="ERROR",
                 width=context.region.width,
+                max_lines=30,
             )
         else:
             utils.label_multiline(

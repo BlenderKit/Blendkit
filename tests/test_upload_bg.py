@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import tempfile
@@ -228,6 +229,14 @@ class TestGetDepsFilesAndDirs(unittest.TestCase):
         )
         deps_files, _ = self._deps()
         self.assertEqual(deps_files, set())
+
+    def test_skipped_files_are_listed_for_the_user(self):
+        movie = self._touch(os.path.join(self.outside, "clip.mp4"))
+        self._image(movie, "MOVIE")
+        listing = os.path.join(self.tmp, upload_bg.SKIPPED_FILES_FILE)
+        upload_bg.get_deps_files_and_dirs(self.project, listing)
+        with open(listing, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), [movie])
 
     def test_movie_symlink_leading_outside_is_skipped(self):
         link = os.path.join(self.project, "clip.mp4")
