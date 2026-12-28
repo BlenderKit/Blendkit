@@ -92,7 +92,12 @@ def handle_create_comment_task(task: client_tasks.Task):
     if task.status == "finished":
         return bk_logger.debug("Creating comment finished - %s", task.message)
     if task.status == "error":
-        return bk_logger.warning("Creating comment failed - %s", task.message)
+        # Imported here: reports pulls in the asset bar, which imports this module.
+        from . import reports
+
+        return reports.add_report(
+            f"Comment was not posted: {task.message}", type="ERROR"
+        )
 
 
 def handle_feedback_comment_task(task: client_tasks.Task):
