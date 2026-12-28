@@ -152,7 +152,7 @@ class TestLoginTelemetry(unittest.TestCase):
     def _prefs(self):
         return bpy.context.preferences.addons[__package__].preferences
 
-    def _run_login_task(self, status, login_attempt):
+    def _run_login_task(self, status, login_attempt, refresh_token="old", message=None):
         task = mock.Mock()
         task.status = status
         task.result = (
@@ -160,10 +160,18 @@ class TestLoginTelemetry(unittest.TestCase):
             if status == "error" and not login_attempt
             else {"access_token": "at", "refresh_token": "rt"}
         )
-        task.message = "Failed to refresh token: 400"
+        task.message = message or (
+            "Failed to refresh token: 400"
+            if status == "error"
+            else bkit_oauth.REFRESHED_TOKENS_MESSAGE
+        )
         task.message_detailed = "details"
         self._prefs().login_attempt = login_attempt
         self.addCleanup(setattr, self._prefs(), "login_attempt", False)
+        self.addCleanup(
+            setattr, self._prefs(), "api_key_refresh", self._prefs().api_key_refresh
+        )
+        self._prefs().api_key_refresh = refresh_token
         if status == "error" and not login_attempt:
             bkit_oauth._refresh_in_flight = True
             self.addCleanup(bkit_oauth._reset_refresh_state)
@@ -186,6 +194,24 @@ class TestLoginTelemetry(unittest.TestCase):
         add-on-started login they must not count as logins."""
         report_event, add_task = self._run_login_task("finished", login_attempt=False)
         report_event.assert_called_once_with("token_refreshed")
+        add_task.assert_called_once()
+
+    def test_login_started_elsewhere_is_ignored(self):
+        for refresh_token in ("", "old"):
+            with self.subTest(refresh_token=refresh_token):
+                report_event, add_task = self._run_login_task(
+                    "finished", False, refresh_token, message="Tokens obtained"
+                )
+                report_event.assert_not_called()
+                add_task.assert_not_called()
+
+    def test_refresh_is_ignored_after_logout(self):
+        _, add_task = self._run_login_task("finished", False, refresh_token="")
+        add_task.assert_not_called()
+
+    def test_own_refresh_is_accepted_with_any_message(self):
+        with mock.patch.object(bkit_oauth, "_refresh_in_flight", True):
+            _, add_task = self._run_login_task("finished", False, message="other")
         add_task.assert_called_once()
 
     def test_error_task_during_login_attempt_is_login_failed(self):

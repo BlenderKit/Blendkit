@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -279,6 +281,72 @@ class AddonInstallationDiagnosticsTests(unittest.TestCase):
         download.install_addon_from_local_file(self.asset, "legacy.zip")
         self.manifest.assert_not_called()
         self.ops.extensions.package_install_files.assert_called_once()
+
+
+class DownloadPostTests(unittest.TestCase):
+    """Only requested files of the requested type are used."""
+
+    def _run(self, *names, asset_type="addon", requested_type="addon"):
+        """Finish a download with files given relatively to the download directory."""
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            download_dir = os.path.join(root, "addons")
+            tracked = {
+                "asset_data": {"id": "1", "name": "Tool", "assetType": requested_type},
+                "download_dirs": [download_dir],
+            }
+            task = client_tasks.Task(
+                data={
+                    "asset_data": {"id": "1", "name": "Tool", "assetType": asset_type},
+                    "resolution": "blend",
+                },
+                app_id="1",
+                task_type="asset_download",
+                task_id="task-id",
+                result={"file_paths": [os.path.join(download_dir, n) for n in names]},
+            )
+            for target, name, value in (
+                (download, "download_tasks", {"task-id": tracked}),
+                (download.paths, "get_res_file", mock.Mock(return_value=({}, ""))),
+                (download.search, "persist_prxc_after_asset_download", mock.Mock()),
+            ):
+                stack.enter_context(mock.patch.object(target, name, value))
+            install = stack.enter_context(
+                mock.patch.object(download, "install_addon_from_local_file")
+            )
+            append = stack.enter_context(
+                mock.patch.object(download, "try_finished_append")
+            )
+            copy = stack.enter_context(mock.patch.object(download.utils, "copy_asset"))
+            try:
+                download.download_post(task)
+            finally:
+                self.calls = [
+                    call for m in (install, append, copy) for call in m.mock_calls
+                ]
+        return install
+
+    def test_file_in_download_dir_is_installed(self):
+        self._run("tool_1/tool.zip").assert_called_once()
+
+    def test_file_elsewhere_is_not_used(self):
+        for names in (
+            ("../other/tool.zip",),
+            ("../addons2/tool.zip",),
+            ("tool_1/../../tool.zip",),
+            ("../other/tool.zip", "tool_1/tool.zip"),
+            ("",),
+        ):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                self._run(*names)
+            self.assertEqual(self.calls, [])
+
+    def test_other_asset_type_is_not_used(self):
+        for asset_type, requested in (("addon", "model"), ("model", "addon")):
+            with self.subTest(requested=requested), self.assertRaises(ValueError):
+                self._run(
+                    "tool_1/tool.zip", asset_type=asset_type, requested_type=requested
+                )
+            self.assertEqual(self.calls, [])
 
 
 class DownloadFailureTests(unittest.TestCase):
