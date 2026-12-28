@@ -200,6 +200,18 @@ class TestGetDepsFilesAndDirs(unittest.TestCase):
         self.assertEqual(deps_files, frames)
         self.assertEqual(img.filepath, "//caches/seq/frame_0001.png")
 
+    def test_sequence_with_text_after_the_frame_number_packs_all_frames(self):
+        seq = os.path.join(self.project, "seq")
+        frames = {
+            self._touch(os.path.join(seq, "v2_0001_color.png")),
+            self._touch(os.path.join(seq, "v2_0002_color.png")),
+        }
+        self._touch(os.path.join(seq, "v2_0001_normal.png"))
+        self._touch(os.path.join(seq, "v3_0001_color.png"))
+        self._image("//seq/v2_0001_color.png", "SEQUENCE")
+        deps_files, _ = self._deps()
+        self.assertEqual(deps_files, frames)
+
     def test_sequence_outside_project_packs_nothing(self):
         img = self._image(os.path.join(self.outside, "hosts"), "SEQUENCE")
         deps_files, deps_dirs = self._deps()

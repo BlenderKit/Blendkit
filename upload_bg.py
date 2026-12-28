@@ -105,14 +105,16 @@ def _in_project(path: str, project_dir: str) -> bool:
 def _sequence_files(fp: str) -> list[str]:
     """Files of the image/volume sequence *fp* belongs to.
 
-    Same folder, same name and extension, only the frame number differs.
+    Same folder, same name and extension, only the frame number differs. Like in
+    Blender, the frame number is the last number in the name ("v2_0001_color.png").
     """
     d, name = os.path.split(fp)
     stem, ext = os.path.splitext(name)
-    head = stem.rstrip("0123456789")
-    if head == stem or not os.path.isdir(d):
+    match = re.fullmatch("(.*?)[0-9]+([^0-9]*)", stem)
+    if match is None or not os.path.isdir(d):
         return [fp] if os.path.isfile(fp) else []
-    pattern = re.compile(re.escape(head) + "[0-9]+" + re.escape(ext))
+    head, tail = match.groups()
+    pattern = re.compile(re.escape(head) + "[0-9]+" + re.escape(tail + ext))
     return [os.path.join(d, fn) for fn in os.listdir(d) if pattern.fullmatch(fn)]
 
 
