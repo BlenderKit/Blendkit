@@ -2286,6 +2286,9 @@ def open_web_url(url: str) -> bool:
     Links from asset and author data can hold any text, and Blender's url_open
     also opens local files and other programs.
 
+    Args:
+        url: The link to open.
+
     Returns:
         True when the link was opened.
     """

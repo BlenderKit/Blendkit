@@ -133,6 +133,8 @@ class UpdaterCachedResultTests(unittest.TestCase):
     def test_failed_check_keeps_the_stored_offer(self):
         self.cache_checked(timedelta(days=2))
         last_check = self.updater.json["last_check"]
+        with open(self.updater.get_json_path(), "w", encoding="utf-8") as f:
+            json.dump(self.updater.json, f)
         self.updater._current_version = (3, 21, 12)
         self.updater._user = "BlenderKit"
         self.updater._repo = "Blendkit"
