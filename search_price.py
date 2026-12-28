@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from typing import Iterable, List, Optional, Tuple
 
 from . import client_lib, paths, utils
@@ -40,7 +41,20 @@ def clear_price_cache() -> None:
     _PRICE_CACHE.clear()
 
 
+def _is_version_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _normalize_version_uuid_list(values: Optional[Iterable[str]]) -> List[str]:
+    """Unique version UUIDs out of ``values``.
+
+    Anything else is dropped: one non-UUID (e.g. an author's numeric id among
+    search results) makes the server refuse the whole lookup.
+    """
     if values is None:
         return []
 
@@ -49,6 +63,9 @@ def _normalize_version_uuid_list(values: Optional[Iterable[str]]) -> List[str]:
         if not value:
             continue
         as_str = str(value)
+        if not _is_version_uuid(as_str):
+            bk_logger.debug("Price lookup skips a non-UUID id: %s", as_str)
+            continue
         if as_str not in normalized:
             normalized.append(as_str)
     return normalized
@@ -98,12 +115,12 @@ def query_user_price(
     if isinstance(version_uuids, str):
         version_uuids = [version_uuids]
 
+    if not version_uuids:
+        raise ValueError("No version UUIDs provided for price lookup.")
+
     version_uuid_list = _normalize_version_uuid_list(version_uuids)
     if page_size > 0:
         version_uuid_list = version_uuid_list[:page_size]
-
-    if not version_uuid_list:
-        raise ValueError("No version UUIDs provided for price lookup.")
 
     # Pull cached entries first.
     fresh_uuids: list[str] = []

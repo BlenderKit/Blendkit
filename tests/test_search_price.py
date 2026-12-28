@@ -1,11 +1,19 @@
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 from .. import search_price
 
 
-def price(uuid):
-    return {"versionUuid": uuid, "discountedPrice": 5.0}
+def price(version_uuid):
+    return {"versionUuid": version_uuid, "discountedPrice": 5.0}
+
+
+def uid(n):
+    return str(uuid.UUID(int=n))
+
+
+A, B, HIDDEN = uid(1), uid(2), uid(3)
 
 
 def refused():
@@ -29,7 +37,7 @@ class TestQueryUserPrice(unittest.TestCase):
             self.requested.append(batch)
             if fail_from is not None and len(self.requested) > fail_from:
                 return refused()
-            entries = [price(uuid) for uuid in batch if uuid not in unpriced]
+            entries = [price(vu) for vu in batch if vu not in unpriced]
             return Mock(status_code=200, json=Mock(return_value=entries))
 
         with patch.object(search_price.client_lib, "blocking_request", respond):
@@ -37,22 +45,32 @@ class TestQueryUserPrice(unittest.TestCase):
         return [entry["versionUuid"] for entry in result]
 
     def test_long_lists_are_split_to_the_server_limit(self):
-        uuids = [f"v{i}" for i in range(250)]
+        uuids = [uid(i) for i in range(250)]
         self.assertEqual(self.query(uuids), uuids)
         self.assertEqual([len(batch) for batch in self.requested], [100, 100, 50])
 
     def test_versions_without_a_price_are_not_requested_again(self):
-        self.assertEqual(self.query(["a", "hidden"], unpriced=["hidden"]), ["a"])
-        self.assertEqual(self.query(["a", "hidden", "b"]), ["a", "b"])
-        self.assertEqual(self.requested, [["a", "hidden"], ["b"]])
+        self.assertEqual(self.query([A, HIDDEN], unpriced=[HIDDEN]), [A])
+        self.assertEqual(self.query([A, HIDDEN, B]), [A, B])
+        self.assertEqual(self.requested, [[A, HIDDEN], [B]])
 
     def test_refused_lookup_is_logged_and_retried(self):
         with self.assertLogs(search_price.bk_logger, level="WARNING") as logs:
-            self.assertEqual(self.query(["a"], fail_from=0), [])
+            self.assertEqual(self.query([A], fail_from=0), [])
         self.assertIn("At most 100", logs.output[0])
-        self.assertEqual(self.query(["a"]), ["a"])
+        self.assertEqual(self.query([A]), [A])
 
     def test_failed_batch_keeps_earlier_prices(self):
-        uuids = [f"v{i}" for i in range(150)]
+        uuids = [uid(i) for i in range(150)]
         with self.assertLogs(search_price.bk_logger, level="WARNING"):
             self.assertEqual(self.query(uuids, fail_from=1), uuids[:100])
+
+    def test_values_that_are_not_version_uuids_are_never_sent(self):
+        # One non-UUID (e.g. an author's numeric id among search results)
+        # makes the server refuse the whole lookup with 400.
+        self.assertEqual(self.query(["123456", A, "", "not-a-uuid"]), [A])
+        self.assertEqual(self.requested, [[A]])
+
+    def test_no_request_when_no_value_is_a_version_uuid(self):
+        self.assertEqual(self.query(["123456"]), [])
+        self.assertEqual(self.requested, [])
