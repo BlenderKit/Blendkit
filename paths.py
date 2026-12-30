@@ -38,6 +38,10 @@ from . import client_lib, global_vars, reports, utils
 
 bk_logger = logging.getLogger(__name__)
 
+ASSET_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+
 BLENDKIT_MANUAL_URL = "https://youtu.be/0P8ZjfbUjeA"
 
 
@@ -701,8 +705,15 @@ def get_texture_directory(asset_data, resolution="blend"):
     return tex_dir_path
 
 
+def check_asset_id(asset_id: Any) -> None:
+    """Raise ValueError unless asset_id is a canonical UUID."""
+    if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
+        raise ValueError(f"Invalid asset id: {asset_id!r}")
+
+
 def get_asset_directory_name(asset_name: str, asset_id: str) -> str:
     """Get name of the directory for the asset."""
+    check_asset_id(asset_id)
     name_slug = slugify(asset_name)
     if len(name_slug) > 16:
         name_slug = name_slug[:16]
@@ -727,12 +738,12 @@ def get_download_filepaths(asset_data, resolution="blend", can_return_others=Fal
     res_file, resolution = get_res_file(
         asset_data, resolution, find_closest_with_url=can_return_others
     )
-    asset_dir_name = get_asset_directory_name(asset_data["name"], asset_data["id"])
 
     file_names = []
 
     if not res_file:
         return file_names
+    asset_dir_name = get_asset_directory_name(asset_data["name"], asset_data["id"])
     # fn = asset_data['file_name'].replace('blend_', '')
     if res_file.get("url") is not None:
         # Tweak the names a bit:

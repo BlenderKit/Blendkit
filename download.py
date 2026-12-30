@@ -1716,6 +1716,7 @@ def download(asset_data: Any, **kwargs: Any) -> None:
         bk_logger.debug(sprops.report)
         return
 
+    paths.check_asset_id(asset_data["id"])
     # incoming data can be either directly dict from python, or blender id property
     # (recovering failed downloads on reload)
     if type(asset_data) == dict:
