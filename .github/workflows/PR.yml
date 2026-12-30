@@ -52,40 +52,38 @@ jobs:
         run: python .github/make-tests-matrix.py >> $GITHUB_OUTPUT
 
   TESTS:
+    name: TESTS (${{ matrix.version }})
     needs: make-tests-matrix
     continue-on-error: true
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
+      max-parallel: 6 # jobs start in the order of the matrix: latest versions first
       matrix: ${{ fromJSON(needs.make-tests-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
       - name: Checkout bk_proxor submodule
         run: git submodule update --init bk_proxor
-      - name: Cache Blender
-        id: blenderBinaryCache
-        uses: actions/cache@v6
+      - name: Set up Blender
+        id: blender
+        uses: ./.github/actions/setup-blender
         with:
-          path: /home/runner/blender
-          key: blender-${{matrix.version}}-${{matrix.sha}}
-      - name: Download Blender
-        if: steps.blenderBinaryCache.outputs.cache-hit != 'true'
-        run: curl ${{ matrix.download_url }} -o /home/runner/blender.tar.xz
-      - name: Mkdir
-        run: mkdir {/home/runner/.local/bin,/home/runner/blender} -p
-      - name: Extract Blender
-        if: steps.blenderBinaryCache.outputs.cache-hit != 'true'
-        run: tar -xf /home/runner/blender.tar.xz -C /home/runner/blender --strip-components=1
-      - name: Add Blender to PATH
-        run: ln -s /home/runner/blender/blender /home/runner/.local/bin/blender
+          version: ${{ matrix.version }}
+          sha: ${{ matrix.sha }}
+          download_url: ${{ matrix.download_url }}
+          required: ${{ matrix.required }}
       - name: Install coverage (Blender Python)
+        if: steps.blender.outputs.available == 'true'
         run: blender --background --python-expr "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'ensurepip']); subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'coverage'])"
         continue-on-error: true
       - name: TEST
+        if: steps.blender.outputs.available == 'true'
         env:
           COVERAGE: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python dev.py test --install-at /home/runner/.config/blender/${{matrix.version_x_y}}/scripts/addons
       - name: Upload Python coverage to Codecov
+        if: steps.blender.outputs.available == 'true'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

@@ -1,0 +1,69 @@
+name: Set up Blender
+description: Put Blender on PATH, from the cache or from the Blender server. Also used by bk_client.
+
+inputs:
+  version:
+    description: Blender version, e.g. 5.3.1
+    required: true
+  sha:
+    description: Commit of a daily build, or "released"
+    required: true
+  download_url:
+    description: Address of the Linux archive
+    required: true
+  required:
+    description: If not "true", a failed download is only a warning
+    default: "true"
+
+outputs:
+  available:
+    description: '"true" if Blender is ready to use'
+    value: ${{ steps.setup.outputs.available }}
+
+runs:
+  using: composite
+  steps:
+    # A path in the workspace, so runner and container jobs can share the cache.
+    - name: Restore Blender from cache
+      id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: .blender
+        key: blender-${{ inputs.version }}-${{ inputs.sha }}
+
+    - name: Download Blender
+      id: setup
+      shell: bash
+      env:
+        CACHED: ${{ steps.cache.outputs.cache-hit }}
+        VERSION: ${{ inputs.version }}
+        URL: ${{ inputs.download_url }}
+        REQUIRED: ${{ inputs.required }}
+      run: |
+        archive="$(mktemp)"
+        download() {
+          curl -fL --no-progress-meter --retry 5 --retry-all-errors --retry-delay 15 \
+            --connect-timeout 20 "$URL" -o "$archive" &&
+            rm -rf .blender && mkdir .blender &&
+            tar -xf "$archive" -C .blender --strip-components=1
+        }
+        if [ "$CACHED" != "true" ] && ! download; then
+          rm -rf .blender "$archive"
+          if [ "$REQUIRED" = "true" ]; then
+            echo "::error title=Blender $VERSION::Could not download $URL"
+            exit 1
+          fi
+          echo "::warning title=Blender $VERSION not tested::Could not download $URL"
+          exit 0
+        fi
+        rm -f "$archive"
+        echo "$PWD/.blender" >> "$GITHUB_PATH"
+        echo "available=true" >> "$GITHUB_OUTPUT"
+
+    # Saved before the tests, so that a failed test does not cause another download.
+    - name: Save Blender to cache
+      if: steps.setup.outputs.available == 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: .blender
+        key: blender-${{ inputs.version }}-${{ inputs.sha }}
