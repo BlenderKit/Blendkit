@@ -604,3 +604,61 @@ class DownloadFailureTests(unittest.TestCase):
         download.prune_stalled_downloads(now=125.0)
         self.cancel.assert_called_once_with("task-id")
         self.assertEqual(list(download.download_tasks), ["active-id"])
+
+
+class CheckMissingTests(unittest.TestCase):
+    """Missing libraries are downloaded again on file open."""
+
+    def _downloaded_ids(self, *assets):
+        libraries = []
+        for number, changes in enumerate(assets):
+            asset_data = {
+                "id": "953ae6c1-7fcd-4521-8924-a092b5022a0a",
+                "assetBaseId": "c181edbd-de56-418b-ab7f-120c06ded48f",
+                "name": "Cat",
+                "assetType": "model",
+                "files": [{"fileType": "blend", "downloadUrl": "", "url": None}],
+                **changes,
+            }
+            library = mock.MagicMock(filepath=f"/missing/library{number}.blend")
+            library.get.side_effect = {"asset_data": asset_data}.get
+            library.__getitem__.side_effect = {"asset_data": asset_data}.__getitem__
+            libraries.append(library)
+        fake_bpy = SimpleNamespace(data=SimpleNamespace(libraries=libraries))
+        with ExitStack() as stack:
+            for target, name, value in (
+                (download, "bpy", fake_bpy),
+                (download, "download_tasks", {}),
+                (download.paths, "get_download_dirs", mock.Mock(return_value=[])),
+                (download.utils, "get_preferences_as_dict", mock.Mock(return_value={})),
+                (download.utils, "get_scene_id", mock.Mock(return_value="scene")),
+            ):
+                stack.enter_context(mock.patch.object(target, name, value))
+            asset_download = stack.enter_context(
+                mock.patch.object(
+                    download.client_lib, "asset_download", return_value={"task_id": "t"}
+                )
+            )
+            download.check_missing()
+        return [call.args[0]["asset_data"]["id"] for call in asset_download.mock_calls]
+
+    def test_missing_library_is_downloaded(self):
+        self.assertEqual(
+            self._downloaded_ids({}), ["953ae6c1-7fcd-4521-8924-a092b5022a0a"]
+        )
+
+    def test_library_with_invalid_id_is_skipped(self):
+        self.assertEqual(
+            self._downloaded_ids({"id": "a/b"}, {}),
+            ["953ae6c1-7fcd-4521-8924-a092b5022a0a"],
+        )
+
+    def test_addon_is_not_a_library(self):
+        self.assertEqual(
+            self._downloaded_ids({"assetType": "addon"}, {}),
+            ["953ae6c1-7fcd-4521-8924-a092b5022a0a"],
+        )
+
+    def test_download_refuses_invalid_id(self):
+        with self.assertRaises(ValueError):
+            download.download({"id": "a/b", "name": "Cat", "assetType": "model"})

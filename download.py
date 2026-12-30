@@ -380,6 +380,13 @@ def check_missing() -> None:
 
     for l in missing:
         asset_data = l["asset_data"]
+        if asset_data.get("assetType") == "addon":
+            continue  # add-ons are never linked as libraries
+        try:
+            paths.check_asset_id(asset_data.get("id"))
+        except ValueError as e:
+            bk_logger.warning("Skipping library %s: %s", l.filepath, e)
+            continue
 
         downloaded = check_existing(asset_data, resolution=asset_data.get("resolution"))
         if downloaded:
