@@ -119,6 +119,19 @@ class TestGetAssetDirectoryName(unittest.TestCase):
                 msg=f'get_asset_directory_name("{asset_name}", "{asset_id}")="{result}"; expected: "{expected}"',
             )
 
+    def test_asset_id_other_than_uuid_is_refused(self):
+        for asset_id in (
+            "cat",
+            "a/b",
+            "a\\b",
+            "",
+            None,
+            "953AE6C1-7FCD-4521-8924-A092B5022A0A",
+            "953ae6c1-7fcd-4521-8924-a092b5022a0a/",
+        ):
+            with self.subTest(asset_id=asset_id), self.assertRaises(ValueError):
+                paths.get_asset_directory_name("cat", asset_id)
+
 
 class TestSlugify(unittest.TestCase):
     """Same test data as in utils_test.go/TestSlugify()"""

@@ -604,3 +604,131 @@ class DownloadFailureTests(unittest.TestCase):
         download.prune_stalled_downloads(now=125.0)
         self.cancel.assert_called_once_with("task-id")
         self.assertEqual(list(download.download_tasks), ["active-id"])
+
+
+class CheckMissingTests(unittest.TestCase):
+    """Missing libraries are downloaded again on file open."""
+
+    def _downloaded_ids(self, *assets):
+        libraries = []
+        for number, changes in enumerate(assets):
+            asset_data = {
+                "id": "953ae6c1-7fcd-4521-8924-a092b5022a0a",
+                "assetBaseId": "c181edbd-de56-418b-ab7f-120c06ded48f",
+                "name": "Cat",
+                "assetType": "model",
+                "files": [{"fileType": "blend", "downloadUrl": "", "url": None}],
+                **changes,
+            }
+            library = mock.MagicMock(filepath=f"/missing/library{number}.blend")
+            library.get.side_effect = {"asset_data": asset_data}.get
+            library.__getitem__.side_effect = {"asset_data": asset_data}.__getitem__
+            libraries.append(library)
+        fake_bpy = SimpleNamespace(data=SimpleNamespace(libraries=libraries))
+        with ExitStack() as stack:
+            for target, name, value in (
+                (download, "bpy", fake_bpy),
+                (download, "download_tasks", {}),
+                (download.paths, "get_download_dirs", mock.Mock(return_value=[])),
+                (download.utils, "get_preferences_as_dict", mock.Mock(return_value={})),
+                (download.utils, "get_scene_id", mock.Mock(return_value="scene")),
+            ):
+                stack.enter_context(mock.patch.object(target, name, value))
+            asset_download = stack.enter_context(
+                mock.patch.object(
+                    download.client_lib, "asset_download", return_value={"task_id": "t"}
+                )
+            )
+            download.check_missing()
+        return [call.args[0]["asset_data"]["id"] for call in asset_download.mock_calls]
+
+    def test_missing_library_is_downloaded(self):
+        self.assertEqual(
+            self._downloaded_ids({}), ["953ae6c1-7fcd-4521-8924-a092b5022a0a"]
+        )
+
+    def test_library_with_invalid_id_is_skipped(self):
+        self.assertEqual(
+            self._downloaded_ids({"id": "a/b"}, {}),
+            ["953ae6c1-7fcd-4521-8924-a092b5022a0a"],
+        )
+
+    def test_addon_is_not_a_library(self):
+        self.assertEqual(
+            self._downloaded_ids({"assetType": "addon"}, {}),
+            ["953ae6c1-7fcd-4521-8924-a092b5022a0a"],
+        )
+
+    def test_redownload_only_reloads_the_library(self):
+        for resolution, expected in (
+            (None, "blend"),
+            ("resolution_1K", "resolution_1K"),
+        ):
+            with self.subTest(resolution=resolution), ExitStack() as stack:
+                asset_data = {
+                    "id": "953ae6c1-7fcd-4521-8924-a092b5022a0a",
+                    "name": "Cat",
+                    "assetType": "model",
+                    "files": [{"fileType": "blend"}, {"fileType": "resolution_1K"}],
+                }
+                if resolution:
+                    asset_data["resolution"] = resolution
+
+                class Library(dict):
+                    filepath = "/missing/library.blend"
+                    reload = mock.Mock()
+
+                library = Library(asset_data=asset_data)
+                other = Library(asset_data={"name": "no id"})
+                other.reload = mock.Mock()
+                other.filepath = __file__
+                fake_bpy = mock.MagicMock()
+                fake_bpy.data.libraries = [other, library]
+                fake_bpy.types.Library = Library
+                fake_bpy.context.mode = "OBJECT"
+                tasks = {}
+                for target, name, value in (
+                    (download, "bpy", fake_bpy),
+                    (download, "download_tasks", tasks),
+                    (
+                        download.paths,
+                        "get_download_dirs",
+                        mock.Mock(return_value=["/data/models"]),
+                    ),
+                    (
+                        download.utils,
+                        "get_preferences_as_dict",
+                        mock.Mock(return_value={}),
+                    ),
+                    (download.utils, "get_scene_id", mock.Mock(return_value="scene")),
+                    (download.search, "persist_prxc_after_asset_download", mock.Mock()),
+                    (
+                        download.client_lib,
+                        "asset_download",
+                        mock.Mock(return_value={"task_id": "t"}),
+                    ),
+                ):
+                    stack.enter_context(mock.patch.object(target, name, value))
+                append = stack.enter_context(
+                    mock.patch.object(download, "try_finished_append")
+                )
+
+                download.check_missing()
+                self.assertEqual(tasks["t"]["PREFS"]["resolution"], expected)
+                download.download_post(
+                    client_tasks.Task(
+                        data=tasks["t"],
+                        app_id="1",
+                        task_type="asset_download",
+                        task_id="t",
+                        result={"file_paths": ["/data/models/cat/cat.blend"]},
+                    )
+                )
+                self.assertEqual(library.filepath, "/data/models/cat/cat.blend")
+                library.reload.assert_called_once_with()
+                other.reload.assert_not_called()
+                append.assert_not_called()
+
+    def test_download_refuses_invalid_id(self):
+        with self.assertRaises(ValueError):
+            download.download({"id": "a/b", "name": "Cat", "assetType": "model"})
