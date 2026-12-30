@@ -388,14 +388,15 @@ def check_missing() -> None:
             bk_logger.warning("Skipping library %s: %s", l.filepath, e)
             continue
 
-        downloaded = check_existing(asset_data, resolution=asset_data.get("resolution"))
+        resolution = asset_data.get("resolution") or "blend"
+        downloaded = check_existing(asset_data, resolution=resolution)
         if downloaded:
             try:
                 l.reload()
             except:
-                download(l["asset_data"], redownload=True)
+                download(asset_data, redownload=True, resolution=resolution)
         else:
-            download(l["asset_data"], redownload=True)
+            download(asset_data, redownload=True, resolution=resolution)
 
 
 def check_unused() -> None:
@@ -1670,10 +1671,11 @@ def download_post(task: client_tasks.Task) -> None:
                 continue
             if (
                 l.get("asset_data") is not None  # type: ignore[attr-defined]
-                and l["asset_data"]["id"] == task.data["asset_data"]["id"]  # type: ignore[index]
+                and l["asset_data"].get("id") == task.data["asset_data"]["id"]  # type: ignore[index]
             ):
                 l.filepath = file_paths[-1]
                 l.reload()
+        return  # the asset is already in the scene
 
     if task.data.get("replace_resolution"):
         # try to relink
