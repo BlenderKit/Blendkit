@@ -1126,6 +1126,7 @@ def draw_proxor_download(
         _get_mvp,
         default_draw_context,
         draw_arrow_batch,
+        draw_mesh_batches,
     )
 
     vis = progress if progress is not None else 100
@@ -1157,23 +1158,12 @@ def draw_proxor_download(
         gpu.matrix.multiply_matrix(mat)
 
         # Draw mesh first so its depth blocks the outline interior.
-        # depth_mask_set(True) writes depth for front faces; the outline pass
-        # then uses LESS_EQUAL to clip back faces that are deeper than those
-        # front faces (interior), keeping only the rim visible.
+        # It writes depth for front faces; the outline pass then uses
+        # LESS_EQUAL to clip back faces that are deeper than those front faces
+        # (interior), keeping only the rim visible.
         mesh = draw_data.get("mesh")
         if mesh:
-            gpu.state.depth_test_set("LESS_EQUAL")
-            gpu.state.depth_mask_set(True)
-            gpu.state.blend_set("ALPHA")
-            gpu.state.face_culling_set("BACK")
-            shader = mesh["shader"]
-            for batch in mesh.get("batches") or []:
-                if batch is not None:
-                    batch.draw(shader)
-            gpu.state.face_culling_set("NONE")
-            gpu.state.depth_mask_set(False)
-            gpu.state.depth_test_set("NONE")
-            gpu.state.blend_set("NONE")
+            draw_mesh_batches(mesh)
 
         # Draw outline after mesh: interior back faces are at greater Z than the
         # front faces already in the depth buffer, so LESS_EQUAL clips them.

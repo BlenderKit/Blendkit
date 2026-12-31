@@ -537,8 +537,13 @@ if __name__ == "__main__":
             try:
                 from .bk_proxor import prx_format as proxor_prx_format
                 from .bk_proxor._blender import generate as proxor_generate
+                from .bk_proxor._blender import simplify as proxor_simplify
 
-                proxor_objects = [o for o in allobs if getattr(o, "type", "") == "MESH"]
+                proxor_objects = [
+                    o
+                    for o in allobs
+                    if getattr(o, "type", "") in proxor_simplify.GEOMETRY_TYPES
+                ]
                 if proxor_objects:
                     print(
                         f"Generating proxor in background for {len(proxor_objects)} objects"
@@ -566,7 +571,7 @@ if __name__ == "__main__":
                     else:
                         print("Proxor generation returned no data")
                 else:
-                    print("Proxor: no mesh objects found in export list")
+                    print("Proxor: no objects with a surface found in export list")
             except Exception as e:
                 print(f"Proxor generation failed in background: {e}")
         elif upload_data["assetType"] == "scene":
