@@ -1106,6 +1106,28 @@ def draw_bbox(
             draw_rect_3d(r, color)
 
 
+def _draw_depth_only(batches: list, outline_shader: gpu.types.GPUShader) -> None:
+    """Write the front faces of outline batches to the depth buffer only.
+
+    Leaves the culling, depth and color mask states as the outline pass needs them.
+
+    Args:
+        batches: Outline batches to draw at their real size.
+        outline_shader: The bound outline shader, with its matrix already set.
+    """
+    outline_shader.uniform_float("outlineWidth", 0.0)
+    gpu.state.face_culling_set("BACK")
+    gpu.state.depth_mask_set(True)
+    gpu.state.color_mask_set(False, False, False, False)
+    try:
+        for batch in batches:
+            batch.draw(outline_shader)
+    finally:
+        gpu.state.color_mask_set(True, True, True, True)
+        gpu.state.depth_mask_set(False)
+        gpu.state.face_culling_set("FRONT")
+
+
 def draw_proxor_download(
     location: Vector,
     rotation: Vector,
@@ -1157,16 +1179,13 @@ def draw_proxor_download(
     try:
         gpu.matrix.multiply_matrix(mat)
 
-        # Draw mesh first so its depth blocks the outline interior.
-        # It writes depth for front faces; the outline pass then uses
-        # LESS_EQUAL to clip back faces that are deeper than those front faces
-        # (interior), keeping only the rim visible.
+        # Draw the part of the mesh that the progress has already revealed.
         mesh = draw_data.get("mesh")
         if mesh:
             draw_mesh_batches(mesh)
 
-        # Draw outline after mesh: interior back faces are at greater Z than the
-        # front faces already in the depth buffer, so LESS_EQUAL clips them.
+        # Draw the outline after the mesh. It consists of enlarged back faces, so
+        # the front faces must be in the depth buffer to hide all but the rim.
         outline = draw_data.get("outline")
         if outline and outline["shader"] is not None:
             shader = outline["shader"]
@@ -1176,11 +1195,14 @@ def draw_proxor_download(
             gpu.state.face_culling_set("FRONT")
             shader.bind()
             shader.uniform_float("ModelViewProjectionMatrix", _get_mvp())
-            shader.uniform_float("outlineWidth", float(ctx.outline_width))
             shader.uniform_float("outlineColor", ctx.outline_color)
-            for batch in outline.get("batches") or []:
-                if batch is not None:
-                    batch.draw(shader)
+            batches = [b for b in outline.get("batches") or [] if b is not None]
+            # The mesh pass skips the part that is not downloaded yet, so write
+            # the depth of the whole object without drawing any color.
+            _draw_depth_only(batches, shader)
+            shader.uniform_float("outlineWidth", float(ctx.outline_width))
+            for batch in batches:
+                batch.draw(shader)
             gpu.state.face_culling_set("NONE")
             gpu.state.depth_test_set("NONE")
             gpu.state.blend_set("NONE")
