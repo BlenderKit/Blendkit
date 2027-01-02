@@ -2316,3 +2316,87 @@ class TestScrollIndicator(unittest.TestCase):
         positions.append(self.thumb_x(6, 0))
         self.assertEqual(positions, sorted(positions))
         self.assertGreater(positions[-1], positions[0])
+
+
+class TestAssetBarTimer(unittest.TestCase):
+    def desired_interval(self, operator):
+        return asset_bar_op.BlenderKitAssetBarOperator._desired_asset_bar_timer_interval(
+            operator
+        )
+
+    def test_idle_timer_is_used_when_nothing_animates(self):
+        operator = SimpleNamespace(_scroll_animating=False)
+        self.assertEqual(
+            self.desired_interval(operator),
+            asset_bar_op.ASSET_BAR_IDLE_TIMER_INTERVAL,
+        )
+
+    def test_scrolling_uses_animation_timer(self):
+        operator = SimpleNamespace(_scroll_animating=True)
+        self.assertEqual(
+            self.desired_interval(operator),
+            asset_bar_op.ASSET_BAR_ANIMATION_TIMER_INTERVAL,
+        )
+
+    def test_dim_fade_uses_animation_timer_only_while_fading(self):
+        fading = SimpleNamespace(
+            _scroll_animating=False,
+            _mini_asset_bar_dim=SimpleNamespace(bg_color=(0.0, 0.0, 0.0, 0.5)),
+            _mini_dim_target=0.0,
+        )
+        settled = SimpleNamespace(
+            _scroll_animating=False,
+            _mini_asset_bar_dim=SimpleNamespace(bg_color=(0.0, 0.0, 0.0, 0.0)),
+            _mini_dim_target=0.0,
+        )
+        self.assertEqual(
+            self.desired_interval(fading),
+            asset_bar_op.ASSET_BAR_ANIMATION_TIMER_INTERVAL,
+        )
+        self.assertEqual(
+            self.desired_interval(settled),
+            asset_bar_op.ASSET_BAR_IDLE_TIMER_INTERVAL,
+        )
+
+    def test_sync_switches_timer_and_tracks_interval(self):
+        old_timer = object()
+        new_timer = object()
+        window_manager = Mock()
+        window_manager.event_timer_add.return_value = new_timer
+        window = object()
+        context = SimpleNamespace(window_manager=window_manager, window=window)
+        operator = SimpleNamespace(
+            _desired_asset_bar_timer_interval=Mock(
+                return_value=asset_bar_op.ASSET_BAR_ANIMATION_TIMER_INTERVAL
+            ),
+            _current_timer_interval=asset_bar_op.ASSET_BAR_IDLE_TIMER_INTERVAL,
+            draw_event=old_timer,
+        )
+
+        asset_bar_op.BlenderKitAssetBarOperator._sync_asset_bar_timer(operator, context)
+
+        window_manager.event_timer_remove.assert_called_once_with(old_timer)
+        window_manager.event_timer_add.assert_called_once_with(
+            asset_bar_op.ASSET_BAR_ANIMATION_TIMER_INTERVAL, window=window
+        )
+        self.assertIs(operator.draw_event, new_timer)
+        self.assertEqual(
+            operator._current_timer_interval,
+            asset_bar_op.ASSET_BAR_ANIMATION_TIMER_INTERVAL,
+        )
+
+    def test_sync_is_noop_when_interval_is_unchanged(self):
+        window_manager = Mock()
+        context = SimpleNamespace(window_manager=window_manager, window=object())
+        operator = SimpleNamespace(
+            _desired_asset_bar_timer_interval=Mock(
+                return_value=asset_bar_op.ASSET_BAR_IDLE_TIMER_INTERVAL
+            ),
+            _current_timer_interval=asset_bar_op.ASSET_BAR_IDLE_TIMER_INTERVAL,
+            draw_event=object(),
+        )
+
+        asset_bar_op.BlenderKitAssetBarOperator._sync_asset_bar_timer(operator, context)
+
+        window_manager.event_timer_remove.assert_not_called()
+        window_manager.event_timer_add.assert_not_called()
