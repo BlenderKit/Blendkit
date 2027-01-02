@@ -303,6 +303,13 @@ def modal_inside(self, context, event):
     if self.context:
         context = self.context
 
+    # Blender sends INBETWEEN_MOUSEMOVE for interpolated cursor motion.
+    # Widgets only react to real MOUSEMOVE events, so skip the per-event
+    # asset-bar work and let the event pass through to other operators.
+    if event.type == "INBETWEEN_MOUSEMOVE":
+        self.mouse_x, self.mouse_y = self._event_coords_in_active_region(event)
+        return {"PASS_THROUGH"}
+
     self._sync_asset_bar_timer(context)
 
     # HANDLE PHOTO THUMBNAIL SWITCH
@@ -574,9 +581,7 @@ def asset_bar_invoke(self, context, event):
 
     args = (self, context)
 
-    self.register_handlers(
-        args, context, timer_interval=ASSET_BAR_IDLE_TIMER_INTERVAL
-    )
+    self.register_handlers(args, context, timer_interval=ASSET_BAR_IDLE_TIMER_INTERVAL)
     self._current_timer_interval = ASSET_BAR_IDLE_TIMER_INTERVAL
 
     self.update_timer_limit = 0.5
@@ -4442,6 +4447,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         dim = getattr(self, "_mini_asset_bar_dim", None)
         if immediate and dim is not None:
             self.widgets = [widget for widget in self.widgets if widget is not dim]
+            self._invalidate_visible_widgets_cache()
             self._mini_asset_bar_dim = None
         elif dim is not None:
             self._mini_dim_target = 0.0
@@ -4450,6 +4456,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             return
         removed = {id(widget) for widget in mini.widgets}
         self.widgets = [widget for widget in self.widgets if id(widget) not in removed]
+        self._invalidate_visible_widgets_cache()
         self.mini_asset_bar = None
         self.draw_tooltip = False
         self.hide_tooltip()
@@ -4480,6 +4487,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         dim.bg_color = (0.0, 0.0, 0.0, alpha)
         if alpha == 0.0 and target == 0.0:
             self.widgets = [widget for widget in self.widgets if widget is not dim]
+            self._invalidate_visible_widgets_cache()
             self._mini_asset_bar_dim = None
         region_redraw()
 
@@ -4493,6 +4501,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             widget for widget in self.widgets if id(widget) not in tooltip_ids
         ]
         self.widgets.extend(tooltip_widgets)
+        self._invalidate_visible_widgets_cache()
 
     def hover_mini_asset(self, widget):
         self.show_tooltip()
@@ -4572,6 +4581,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         self.mini_asset_bar = mini
         self._mini_asset_bar_dim = dim
         self.widgets.extend([dim, *mini.widgets])
+        self._invalidate_visible_widgets_cache()
         self.raise_tooltip()
         region_redraw()
 
@@ -4638,6 +4648,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 self.hide_tooltip()
                 mini.build_widgets()
                 self.widgets.extend(mini.widgets)
+                self._invalidate_visible_widgets_cache()
                 self.raise_tooltip()
         region_redraw()
         return True

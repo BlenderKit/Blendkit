@@ -2320,8 +2320,10 @@ class TestScrollIndicator(unittest.TestCase):
 
 class TestAssetBarTimer(unittest.TestCase):
     def desired_interval(self, operator):
-        return asset_bar_op.BlenderKitAssetBarOperator._desired_asset_bar_timer_interval(
-            operator
+        return (
+            asset_bar_op.BlenderKitAssetBarOperator._desired_asset_bar_timer_interval(
+                operator
+            )
         )
 
     def test_idle_timer_is_used_when_nothing_animates(self):
@@ -2400,3 +2402,46 @@ class TestAssetBarTimer(unittest.TestCase):
 
         window_manager.event_timer_remove.assert_not_called()
         window_manager.event_timer_add.assert_not_called()
+
+
+class TestAssetBarInterpolatedMouse(unittest.TestCase):
+    def test_interpolated_mouse_move_skips_modal_work(self):
+        operator = SimpleNamespace(
+            _finished=False,
+            context=None,
+            mouse_x=0,
+            mouse_y=0,
+            _event_coords_in_active_region=Mock(return_value=(12, 34)),
+            _sync_asset_bar_timer=Mock(),
+        )
+        bpy_context = SimpleNamespace(
+            window_manager=SimpleNamespace(blenderkitUI=SimpleNamespace(turn_off=False))
+        )
+        event = SimpleNamespace(type="INBETWEEN_MOUSEMOVE")
+
+        with patch.object(asset_bar_op.bpy, "context", bpy_context):
+            result = asset_bar_op.modal_inside(operator, None, event)
+
+        self.assertEqual(result, {"PASS_THROUGH"})
+        self.assertEqual((operator.mouse_x, operator.mouse_y), (12, 34))
+        operator._sync_asset_bar_timer.assert_not_called()
+
+    def test_regular_mouse_move_reaches_modal_work(self):
+        operator = SimpleNamespace(
+            _finished=False,
+            context=None,
+            mouse_x=0,
+            mouse_y=0,
+            _event_coords_in_active_region=Mock(return_value=(12, 34)),
+            _sync_asset_bar_timer=Mock(side_effect=RuntimeError("reached modal work")),
+        )
+        bpy_context = SimpleNamespace(
+            window_manager=SimpleNamespace(blenderkitUI=SimpleNamespace(turn_off=False))
+        )
+        event = SimpleNamespace(type="MOUSEMOVE")
+
+        with (
+            patch.object(asset_bar_op.bpy, "context", bpy_context),
+            self.assertRaisesRegex(RuntimeError, "reached modal work"),
+        ):
+            asset_bar_op.modal_inside(operator, None, event)

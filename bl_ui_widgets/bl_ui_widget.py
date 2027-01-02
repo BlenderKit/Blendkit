@@ -42,6 +42,7 @@ def resolve_fill_color(preferred_color, fallback_color):
 
 
 _suppress_region_redraw = False
+_widget_state_generation = 0
 
 
 def region_redraw(ctx: bpy.types.Context = None):
@@ -262,7 +263,9 @@ class BL_UI_Widget:
 
     @visible.setter
     def visible(self, value):
+        global _widget_state_generation
         if value != self._is_visible:
+            _widget_state_generation += 1
             region_redraw()
         self._is_visible = value
 
@@ -272,7 +275,9 @@ class BL_UI_Widget:
 
     @active.setter
     def active(self, value):
+        global _widget_state_generation
         if value != self._is_active:
+            _widget_state_generation += 1
             region_redraw()
         self._is_active = value
 
