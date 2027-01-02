@@ -172,6 +172,12 @@ SCROLL_INPUT_GAP = 0.05  # s; idle gap before inertia takes over
 SCROLL_DT_CAP = 0.1  # s; max frame dt (avoid jumps after lag spikes)
 SCROLL_VELOCITY_SAMPLE = 0.06  # s; window over which trackpad velocity is averaged
 
+# Asset bar modal timer intervals. Idle polling matches the base draw
+# operator's 0.1 s timer; the timer is raised to 60 Hz only while a
+# smooth-scroll animation or the mini bar dim fade is in flight.
+ASSET_BAR_IDLE_TIMER_INTERVAL = 0.1
+ASSET_BAR_ANIMATION_TIMER_INTERVAL = 1 / 60
+
 # Smooth scroll relies on per-frame partial-row offsets that need the
 # GPU scissor API (gpu.state.scissor_test_set / scissor_set) to clip
 # top/bottom rows during the animation so they don't spill outside the
@@ -297,6 +303,15 @@ def modal_inside(self, context, event):
     if self.context:
         context = self.context
 
+    # Blender sends INBETWEEN_MOUSEMOVE for interpolated cursor motion.
+    # Widgets only react to real MOUSEMOVE events, so skip the per-event
+    # asset-bar work and let the event pass through to other operators.
+    if event.type == "INBETWEEN_MOUSEMOVE":
+        self.mouse_x, self.mouse_y = self._event_coords_in_active_region(event)
+        return {"PASS_THROUGH"}
+
+    self._sync_asset_bar_timer(context)
+
     # HANDLE PHOTO THUMBNAIL SWITCH
     if (
         hasattr(self, "needs_tooltip_update")
@@ -340,9 +355,12 @@ def modal_inside(self, context, event):
 
     if event.type == "TIMER":
         self.mini_bar_dim_tick(time.time())
+        self._sync_asset_bar_timer(context)
 
     self.open_pending_collection_mini_bar()
-    if self.handle_mini_asset_bar_event(event):
+    mini_bar_handled = self.handle_mini_asset_bar_event(event)
+    self._sync_asset_bar_timer(context)
+    if mini_bar_handled:
         return {"RUNNING_MODAL"}
 
     is_quad_view = self._is_quad_view(context)
@@ -480,6 +498,7 @@ def modal_inside(self, context, event):
     self.mouse_x, self.mouse_y = self._event_coords_in_active_region(event)
     self.shift_pressed = event.shift
     if self.handle_widget_events(event):
+        self._sync_asset_bar_timer(context)
         return {"RUNNING_MODAL"}
 
     if event.type in {"ESC"} and event.value == "PRESS":
@@ -495,6 +514,7 @@ def modal_inside(self, context, event):
     # is in flight; cheap no-op once settled.
     if self._scroll_animating and event.type == "TIMER":
         self._smooth_scroll_tick(time.time())
+        self._sync_asset_bar_timer(context)
 
     # SCROLL INPUT
     # All scroll-like input (vertical wheel, horizontal/tilt wheel, trackpad pan)
@@ -507,6 +527,7 @@ def modal_inside(self, context, event):
     # Wheel and trackpad events never arrive in the same event so there is no
     # double-step risk.
     if self._handle_scroll_event(context, event):
+        self._sync_asset_bar_timer(context)
         return {"RUNNING_MODAL"}
 
     if self.check_ui_resized(context):
@@ -542,6 +563,7 @@ def modal_inside(self, context, event):
         if event.type == "LEFTMOUSE":
             if event.value == "PRESS":
                 bpy.context.window_manager["appendable"] = False
+    self._sync_asset_bar_timer(context)
     return {"PASS_THROUGH"}
 
 
@@ -559,14 +581,14 @@ def asset_bar_invoke(self, context, event):
 
     args = (self, context)
 
-    self.register_handlers(args, context)
+    self.register_handlers(args, context, timer_interval=ASSET_BAR_IDLE_TIMER_INTERVAL)
+    self._current_timer_interval = ASSET_BAR_IDLE_TIMER_INTERVAL
 
     self.update_timer_limit = 0.5
     self.update_timer_start = time.time()
-    # Fast timer so the scroll animation can tick smoothly even when the
-    # user is not producing any other events (post-release momentum, wheel
-    # decay, etc.). Heavy per-tick work is still gated by `update_timer_limit`.
-    self._timer = context.window_manager.event_timer_add(1 / 60, window=context.window)
+    # The modal timer starts at the idle rate. `_sync_asset_bar_timer` raises
+    # it to the animation rate only while smooth scrolling (or the mini bar
+    # dim fade) is in flight, then drops it back to idle.
 
     context.window_manager.modal_handler_add(self)
     global active_area_pointer
@@ -3661,6 +3683,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._current_timer_interval = None
         self._quad_view_state = None
         self._restart_pending = False
         self._reset_resize_state()
@@ -3917,8 +3940,6 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         self.close_mini_asset_bar(immediate=True)
         self.restore_resize_cursor()
         self._reset_resize_state()
-
-        context.window_manager.event_timer_remove(self._timer)
 
         ui_props = bpy.context.window_manager.blenderkitUI
         ui_props.assetbar_on = False
@@ -4426,6 +4447,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         dim = getattr(self, "_mini_asset_bar_dim", None)
         if immediate and dim is not None:
             self.widgets = [widget for widget in self.widgets if widget is not dim]
+            self._invalidate_visible_widgets_cache()
             self._mini_asset_bar_dim = None
         elif dim is not None:
             self._mini_dim_target = 0.0
@@ -4434,6 +4456,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             return
         removed = {id(widget) for widget in mini.widgets}
         self.widgets = [widget for widget in self.widgets if id(widget) not in removed]
+        self._invalidate_visible_widgets_cache()
         self.mini_asset_bar = None
         self.draw_tooltip = False
         self.hide_tooltip()
@@ -4464,6 +4487,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         dim.bg_color = (0.0, 0.0, 0.0, alpha)
         if alpha == 0.0 and target == 0.0:
             self.widgets = [widget for widget in self.widgets if widget is not dim]
+            self._invalidate_visible_widgets_cache()
             self._mini_asset_bar_dim = None
         region_redraw()
 
@@ -4477,6 +4501,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
             widget for widget in self.widgets if id(widget) not in tooltip_ids
         ]
         self.widgets.extend(tooltip_widgets)
+        self._invalidate_visible_widgets_cache()
 
     def hover_mini_asset(self, widget):
         self.show_tooltip()
@@ -4556,6 +4581,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         self.mini_asset_bar = mini
         self._mini_asset_bar_dim = dim
         self.widgets.extend([dim, *mini.widgets])
+        self._invalidate_visible_widgets_cache()
         self.raise_tooltip()
         region_redraw()
 
@@ -4622,6 +4648,7 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
                 self.hide_tooltip()
                 mini.build_widgets()
                 self.widgets.extend(mini.widgets)
+                self._invalidate_visible_widgets_cache()
                 self.raise_tooltip()
         region_redraw()
         return True
@@ -5674,6 +5701,41 @@ class BlenderKitAssetBarOperator(BL_UI_OT_draw_operator):
         self._scroll_travel_dir = 0
         self.scroll_offset += slot_step
         self.scroll_update()
+
+    def _desired_asset_bar_timer_interval(self) -> float:
+        """Return the modal timer interval needed for the current state."""
+        if getattr(self, "_scroll_animating", False):
+            return ASSET_BAR_ANIMATION_TIMER_INTERVAL
+        dim = getattr(self, "_mini_asset_bar_dim", None)
+        if dim is not None:
+            target = getattr(self, "_mini_dim_target", 0.0)
+            try:
+                alpha = dim.bg_color[3]
+            except (AttributeError, IndexError, TypeError, ReferenceError):
+                alpha = target
+            if alpha != target:
+                return ASSET_BAR_ANIMATION_TIMER_INTERVAL
+        return ASSET_BAR_IDLE_TIMER_INTERVAL
+
+    def _sync_asset_bar_timer(self, context):
+        """Switch the modal timer between idle and animation rates."""
+        interval = self._desired_asset_bar_timer_interval()
+        if getattr(self, "_current_timer_interval", None) == interval:
+            return
+        draw_event = getattr(self, "draw_event", None)
+        if draw_event is None:
+            return
+        wm = getattr(context, "window_manager", None)
+        if wm is None:
+            wm = bpy.context.window_manager
+        window = getattr(context, "window", None)
+        if window is None:
+            window = getattr(bpy.context, "window", None)
+        if window is None:
+            return
+        wm.event_timer_remove(draw_event)
+        self.draw_event = wm.event_timer_add(interval, window=window)
+        self._current_timer_interval = interval
 
     # --- Smooth-scroll helpers ------------------------------------------------
 

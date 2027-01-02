@@ -7,6 +7,7 @@ import gpu
 from bpy.types import Operator
 
 from .. import ui_bgl
+from . import bl_ui_widget as _widget_mod
 from .bl_ui_widget import region_redraw
 
 
@@ -82,9 +83,12 @@ class BL_UI_OT_draw_operator(Operator):
 
         self.widgets = []
         self._timer_interval = 0.1
+        self._visible_widgets_cache = None
+        self._visible_widgets_key = None
 
     def init_widgets(self, context, widgets):
         self.widgets = widgets
+        self._invalidate_visible_widgets_cache()
         for widget in self.widgets:
             widget.init(context)
 
@@ -129,10 +133,26 @@ class BL_UI_OT_draw_operator(Operator):
         self.draw_handle = None
         self.draw_event = None
 
+    def _invalidate_visible_widgets_cache(self):
+        self._visible_widgets_cache = None
+        self._visible_widgets_key = None
+
+    def _get_visible_widgets(self):
+        """Return visible widgets, cached until visibility or list changes."""
+        widgets = self.widgets
+        generation = _widget_mod._widget_state_generation
+        key = (id(widgets), len(widgets), generation)
+        if getattr(self, "_visible_widgets_key", None) != key:
+            self._visible_widgets_cache = [
+                widget for widget in widgets if getattr(widget, "_is_visible", True)
+            ]
+            self._visible_widgets_key = key
+        return self._visible_widgets_cache
+
     def handle_widget_events(self, event):
         grid_clip = _compute_grid_clip(self)
         # Iterate reversed so top/front widgets get priority on overlap.
-        for widget in reversed(self.widgets):
+        for widget in reversed(self._get_visible_widgets()):
             if (
                 getattr(widget, "_is_grid_widget", False)
                 and grid_clip is not None
@@ -247,7 +267,7 @@ def draw_callback_px_separated(self, op, context):
 
         with ui_bgl.overlay_matrix_guard(region), ui_bgl.overlay_depth_state_guard():
             scissor_active = False
-            for widget in self.widgets:
+            for widget in self._get_visible_widgets():
                 is_grid = getattr(widget, "_is_grid_widget", False)
                 if (
                     is_grid
